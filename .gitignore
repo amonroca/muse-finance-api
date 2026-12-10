@@ -1,4 +1,8 @@
-# Logs
+node_modules/
+dist/
+.env
+coverage/
+.vercel/# Logs
 logs
 *.log
 npm-debug.log*

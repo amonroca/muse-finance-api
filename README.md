@@ -1,1 +1,106 @@
-# muse-finance-api
+# Muse Finance API
+
+Backend REST para integrar itens Pluggy ao Muse, com PostgreSQL no Supabase e execução local ou na Vercel. Esta implementação é para uma única instalação do Muse: um token dá acesso a todos os itens sincronizados. Não há isolamento entre usuários ou tenants.
+
+## Estrutura
+
+```text
+api/index.ts                 entrada serverless
+src/app.ts                   aplicação Express
+src/server.ts                servidor local
+src/config/                  configuração
+src/controllers/             controladores HTTP
+src/db/                      cliente Supabase
+src/mappers/                 normalização de transações
+src/middlewares/             autenticação
+src/repositories/            acesso ao banco
+src/routes/                  rotas
+src/services/                Pluggy, sincronização e categorização
+src/types/                   tipos do domínio
+sql/001_init.sql             tabelas, índices, trigger e função de paginação
+tests/                       testes automatizados
+```
+
+## Supabase
+
+1. Crie um projeto no [Supabase](https://supabase.com/dashboard) e aguarde seu provisionamento.
+2. No SQL Editor, execute integralmente [sql/001_init.sql](sql/001_init.sql). Ele cria `transactions`, `categorization_rules` e `webhook_events`, seus índices, validações, trigger e função de paginação. Use-o em um banco novo: `CREATE TABLE IF NOT EXISTS` não migra tabelas preexistentes.
+3. Em Project Settings / API, copie a URL e as chaves **secret** e **publishable** para `SUPABASE_URL`, `SUPABASE_SECRET_KEY` e `SUPABASE_PUBLISHABLE_KEY`. Configure `SUPABASE_JWKS_URL` para `https://SEU-PROJETO.supabase.co/auth/v1/.well-known/jwks.json`. `SUPABASE_SERVICE_ROLE_KEY` continua aceito como fallback legado. Chaves secretas contornam RLS: mantenha-as exclusivamente no servidor e nunca as exponha no Muse ou no Git.
+4. As tabelas possuem RLS habilitado, sem políticas públicas, e não concedem acesso a `anon`/`authenticated`. A API usa a service role. Os dados brutos e os logs podem conter informações financeiras sensíveis: limite acesso, retenção e backups conforme sua política de segurança.
+
+`transactions` usa o ID da Pluggy prefixado com `pluggy-tx-` como chave estável, `BIGINT` para centavos e `(data_hora, id)` para ordenação e cursor. São aceitos somente valores não negativos de até `Number.MAX_SAFE_INTEGER` centavos para garantir representação exata no JSON. O tipo indica entrada ou saída. `updated_at` é atualizado em cada upsert.
+
+## Configuração local
+
+Requer Node.js 22.12 ou superior e npm. Crie `.env` a partir de [.env.example](.env.example), sem versionar o arquivo. Preencha as credenciais do Supabase e as credenciais da aplicação Pluggy obtidas no dashboard. Conecte previamente o item do MeuPluggy e obtenha seu `itemId`; esta API não cria conexões nem Connect Tokens.
+
+Gere uma credencial Muse aleatória:
+
+```sh
+node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
+```
+
+Defina o resultado como `MUSE_API_TOKEN` em `.env` e nas variáveis do projeto Vercel. Opcionalmente configure `PLUGGY_CONNECTOR_ID` com o ID real do conector MeuPluggy para rejeitar itens de outros conectores; sem essa variável, qualquer item acessível pelas credenciais Pluggy pode ser sincronizado. Configure também `PLUGGY_WEBHOOK_SECRET` conforme descrito abaixo.
+
+```sh
+npm install
+npm run dev
+```
+
+O servidor local escuta em `http://localhost:3000`, ou na porta `PORT`. Para produção local, use `npm run build` seguido de `npm start`. Execute `npm run typecheck` e `npm test` para verificar o projeto.
+
+## Deploy na Vercel
+
+Importe o repositório, selecione Node.js 22.x nas configurações do projeto e adicione as variáveis de `.env.example` no ambiente apropriado, sem enviar segredos ao repositório. Publique o projeto. A Vercel encaminha as rotas à função Express em [api/index.ts](api/index.ts); o servidor local não é iniciado na função serverless. O limite de duração configurado é 60 segundos e depende do plano e das configurações da Vercel.
+
+## Credencial Muse
+
+Envie `Authorization: Bearer <MUSE_API_TOKEN>` em **cada** requisição a `/transacoes` e `/sync/item/:itemId`. Ausência ou credencial incorreta retorna `401`. A comparação usa hashes de tamanho fixo e `timingSafeEqual`.
+
+Para rotacionar sem interromper os clientes: configure `MUSE_API_TOKEN_PREVIOUS` com o token atual e `MUSE_API_TOKEN` com o novo; faça um novo deploy, atualize o Muse para enviar o novo token, confirme a migração e remova o token anterior com outro deploy. Durante essa janela ambos continuam válidos. Mantenha tokens fora dos logs.
+
+## Pluggy e webhooks
+
+No dashboard da Pluggy, configure a URL pública HTTPS `https://SEU-DOMINIO/webhooks/pluggy` para eventos de itens e transações. Para autenticação, configure um cabeçalho personalizado `X-Webhook-Secret` no webhook do dashboard e coloque o mesmo valor aleatório em `PLUGGY_WEBHOOK_SECRET`. Com essa variável vazia, o endpoint **não autentica** o chamador, portanto não é apropriado para produção. A URL configurada diretamente em um item ou Connect Token não envia cabeçalhos personalizados: use um webhook do dashboard para este mecanismo. Esta implementação não verifica assinatura HMAC da Pluggy.
+
+Os eventos `item/created`, `item/updated`, `transactions/created` e `transactions/updated` consultam o item e sincronizam todas as páginas das contas correntes e cartões de crédito. O servidor obtém uma API key em `/auth`, renova antecipadamente e tenta novamente uma vez após `401`. Upserts pelo ID tornam reentregas idempotentes. Eventos não tratados são registrados como `ignored`; `transactions/deleted` e `item/deleted` **não removem** registros, exigindo reconciliação operacional. A tabela de logs registra cada tentativa, inclusive reentregas e falhas.
+
+O processamento é síncrono e só responde `200` após concluir; erros retornam `500` para permitir novas tentativas. A Pluggy espera uma resposta em até 10 segundos e pode reenviar o evento se uma sincronização completa demorar mais, inclusive antes do limite da Vercel. Para produção com histórico grande ou alta frequência, implemente uma fila durável e um worker independente: persistir o trabalho antes de responder `202`, com tentativas e monitoramento. Não execute trabalho em background após responder em uma função serverless. Valores não BRL ou com fração de centavo são rejeitados em vez de convertidos silenciosamente; falhas e timeouts exigem monitoramento e eventual sincronização manual.
+
+Sincronização sob demanda:
+
+```sh
+curl -X POST "https://SEU-DOMINIO/sync/item/ITEM_UUID" -H "Authorization: Bearer SEU_TOKEN"
+```
+
+## Categorização
+
+Regras ativas em `categorization_rules` são avaliadas em ordem de `priority` crescente e depois `id`. `match_field` aceita `descricao`, `estabelecimento`, `origem`, `tipo` ou `keyword` (descrição e estabelecimento); `match_type` aceita `contains`, `equals` ou `starts_with`. A comparação ignora caixa e acentos. Em seguida são consultadas subcategoria, categoria e categoria do estabelecimento retornadas pela Pluggy; valores desconhecidos tornam-se `Outros`. Somente as 12 categorias oficiais são aceitas pelo banco e pelo código.
+
+Exemplo no SQL Editor:
+
+```sql
+insert into public.categorization_rules (priority, match_field, match_type, pattern, target_category)
+values (10, 'keyword', 'contains', 'padaria', 'Mercado');
+```
+
+Mudanças em regras são aplicadas na próxima sincronização; elas não recategorizam registros anteriores automaticamente. Contas bancárias sem método reconhecido usam `debito`, cartões usam `cartao`, e o tipo de movimento vem de `type` da Pluggy. Não há cálculos de fechamento de fatura, ciclo salarial ou metas.
+
+## Polling de transações
+
+```sh
+curl -G "https://SEU-DOMINIO/transacoes" \
+	-H "Authorization: Bearer SEU_TOKEN" \
+	--data-urlencode "desde=2026-12-09T00:00:00-03:00" \
+	--data-urlencode "limite=100"
+```
+
+`desde` deve ser ISO 8601 com fuso e é **inclusivo** (`>=`): isso devolve também todos os registros na fronteira, portanto o Muse deve deduplicar por `id`. `limite` é inteiro de 1 a 500, padrão 100. Sem `desde` ou cursor, são devolvidos os `limite` registros mais recentes, em ordem crescente, e `cursor` é `null`; para percorrer o histórico, forneça uma data inicial. Ao receber um cursor não nulo, envie-o como `cursor` na próxima requisição, até receber `null`; pode omitir `desde` nas páginas seguintes. O cursor preserva a precisão do PostgreSQL e o desempate por ID. A saída usa `America/Sao_Paulo` (atualmente `-03:00`; datas históricas podem ter outro offset por horário de verão).
+
+O cursor não cria um snapshot: inserções retroativas, alterações de transações antigas e exclusões não são um feed de mudanças. Um polling baseado apenas na última `data_hora` não consegue detectar esses casos. Para evitar perdas, o Muse deve consultar periodicamente uma janela de sobreposição suficiente e fazer upsert por ID; para garantias completas é necessário implementar um feed baseado em alterações e tombstones. O valor de `data_hora` exposto tem precisão de milissegundos; o cursor conserva a precisão original.
+
+## Referências
+
+- [Autenticação Pluggy](https://docs.pluggy.ai/pt/docs/authentication)
+- [Webhooks Pluggy](https://docs.pluggy.ai/pt/docs/developer-tools/webhooks-ref)
+- [Transações com cursor](https://docs.pluggy.ai/pt/reference/transaction/transactions-list-by-cursor)

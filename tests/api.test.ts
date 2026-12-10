@@ -1,0 +1,56 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import request from 'supertest';
+import { createApp } from '../src/app';
+import { FinanceController } from '../src/controllers/finance';
+import { FinanceRepository, PageQuery } from '../src/repositories/finance';
+import { SyncService } from '../src/services/sync';
+import { Transaction } from '../src/types/domain';
+
+const rows: Transaction[] = ['a', 'b', 'c'].map((id) => ({
+  id, external_id: id, item_id: 'item', account_id: 'account', data_hora: '2026-12-09T15:34:00.123456+00:00', descricao: id, estabelecimento: null,
+  valor_centavos: 100, origem: 'conta_corrente', forma_pagamento: 'pix', categoria: 'Outros', tipo: 'debito', parcela_atual: null, parcela_total: null, raw_payload: null
+}));
+const list = vi.fn(async (query: PageQuery) => {
+  const filtered = query.cursorId ? rows.filter((row) => row.id > query.cursorId!) : rows;
+  return (query.since || query.cursorTime ? filtered : filtered.slice(-query.limit)).slice(0, query.limit);
+});
+const repository = { list, log: vi.fn(async () => 1), logStatus: vi.fn(async () => undefined) } as unknown as FinanceRepository;
+const sync = { syncItem: vi.fn(async () => 3) } as unknown as SyncService;
+const app = createApp(new FinanceController(repository, sync));
+
+beforeEach(() => { process.env.MUSE_API_TOKEN = 'secret'; delete process.env.MUSE_API_TOKEN_PREVIOUS; delete process.env.PLUGGY_WEBHOOK_SECRET; list.mockClear(); });
+afterEach(() => { delete process.env.MUSE_API_TOKEN; delete process.env.MUSE_API_TOKEN_PREVIOUS; delete process.env.PLUGGY_WEBHOOK_SECRET; });
+
+describe('API Muse', () => {
+  it('exige Bearer válido e aceita token anterior na rotação', async () => {
+    expect((await request(app).get('/transacoes')).status).toBe(401);
+    expect((await request(app).get('/transacoes').set('Authorization', 'Bearer wrong')).status).toBe(401);
+    process.env.MUSE_API_TOKEN_PREVIOUS = 'old';
+    expect((await request(app).get('/transacoes').set('Authorization', 'Bearer old')).status).toBe(200);
+  });
+  it('pagina empates sem perder registros e preserva precisão no cursor', async () => {
+    const first = await request(app).get('/transacoes').query({ desde: '2026-12-09T15:34:00Z', limite: '2' }).set('Authorization', 'Bearer secret');
+    expect(first.status).toBe(200);
+    expect(first.body.transacoes.map((row: Transaction) => row.id)).toEqual(['a', 'b']);
+    expect(first.body.transacoes[0].data_hora).toBe('2026-12-09T12:34:00.123-03:00');
+    const second = await request(app).get('/transacoes').query({ cursor: first.body.cursor, limite: '2' }).set('Authorization', 'Bearer secret');
+    expect(second.status).toBe(200);
+    expect(list.mock.calls[1]?.[0].cursorTime).toBe('2026-12-09T15:34:00.123456+00:00');
+    expect(second.body.transacoes.map((row: Transaction) => row.id)).toEqual(['c']);
+    expect(second.body.cursor).toBeNull();
+  });
+  it('retorna os mais recentes em ordem crescente sem desde', async () => {
+    const response = await request(app).get('/transacoes').query({ limite: '2' }).set('Authorization', 'Bearer secret');
+    expect(response.body.transacoes.map((row: Transaction) => row.id)).toEqual(['b', 'c']);
+    expect(response.body.cursor).toBeNull();
+  });
+  it('rejeita parâmetros e cursor inválidos', async () => {
+    expect((await request(app).get('/transacoes?limite=0').set('Authorization', 'Bearer secret')).status).toBe(400);
+    expect((await request(app).get('/transacoes?cursor=abc').set('Authorization', 'Bearer secret')).status).toBe(400);
+  });
+  it('verifica segredo do webhook quando configurado', async () => {
+    process.env.PLUGGY_WEBHOOK_SECRET = 'webhook-secret';
+    expect((await request(app).post('/webhooks/pluggy').send({ event: 'item/updated' })).status).toBe(401);
+    expect((await request(app).post('/webhooks/pluggy').set('X-Webhook-Secret', 'webhook-secret').send({ event: 'item/updated', itemId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa' })).status).toBe(200);
+  });
+});
