@@ -48,9 +48,23 @@ describe('API Muse', () => {
     expect((await request(app).get('/transacoes?limite=0').set('Authorization', 'Bearer secret')).status).toBe(400);
     expect((await request(app).get('/transacoes?cursor=abc').set('Authorization', 'Bearer secret')).status).toBe(400);
   });
+  it('rejeita webhook quando o segredo está ausente ou vazio', async () => {
+    vi.mocked(repository.log).mockClear();
+    vi.mocked(sync.syncItem).mockClear();
+    for (const secret of [undefined, '']) {
+      if (secret === undefined) delete process.env.PLUGGY_WEBHOOK_SECRET;
+      else process.env.PLUGGY_WEBHOOK_SECRET = secret;
+      const payload = { event: 'item/updated', itemId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa' };
+      expect((await request(app).post('/webhooks/pluggy').send(payload)).status).toBe(503);
+      expect((await request(app).post('/webhooks/pluggy').set('X-Webhook-Secret', 'anything').send(payload)).status).toBe(503);
+    }
+    expect(repository.log).not.toHaveBeenCalled();
+    expect(sync.syncItem).not.toHaveBeenCalled();
+  });
   it('verifica segredo do webhook quando configurado', async () => {
     process.env.PLUGGY_WEBHOOK_SECRET = 'webhook-secret';
     expect((await request(app).post('/webhooks/pluggy').send({ event: 'item/updated' })).status).toBe(401);
+    expect((await request(app).post('/webhooks/pluggy').set('X-Webhook-Secret', 'wrong').send({ event: 'item/updated' })).status).toBe(401);
     expect((await request(app).post('/webhooks/pluggy').set('X-Webhook-Secret', 'webhook-secret').send({ event: 'item/updated', itemId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa' })).status).toBe(200);
   });
 });
