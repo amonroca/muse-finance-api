@@ -73,6 +73,73 @@ Sincronização sob demanda:
 curl -X POST "https://SEU-DOMINIO/sync/item/ITEM_UUID" -H "Authorization: Bearer SEU_TOKEN"
 ```
 
+## Reconciliação agendada
+
+Webhooks só chegam quando a Pluggy atualiza o item; em itens sem auto-sync ativo, a atualização depende de disparo manual no portal Meu Pluggy e os dados param de fluir em silêncio. Para não depender disso, `GET`/`POST /cron/reconcile` pede à Pluggy uma nova coleta de cada item configurado (`PATCH /items/{id}` com as credenciais armazenadas — o equivalente via API da sincronização manual no portal), aguarda a coleta terminar dentro de um orçamento de 40 segundos e sincroniza as transações pelo mesmo caminho do webhook. Se a coleta passar do orçamento, o resultado é `pending` e o webhook `item/updated` sincroniza quando ela terminar.
+
+Configuração:
+
+- `PLUGGY_ITEM_IDS`: UUIDs dos itens separados por vírgula. Sem ela, o endpoint responde `503`.
+- `CRON_SECRET`: segredo do endpoint. A chamada exige `Authorization: Bearer <CRON_SECRET>`; sem a variável configurada o endpoint recusa todas as chamadas (fail-closed). O mesmo valor precisa estar configurado na Vercel e no Vault do Supabase (ver agendamento abaixo). Na Vercel, o cron envia esse cabeçalho automaticamente quando a variável está definida no projeto.
+
+### Agendamento principal: cron do Supabase (de hora em hora)
+
+O agendador principal é o cron do próprio Supabase (`pg_cron` + `pg_net`), que chama o endpoint de hora em hora — o intervalo mínimo de atualização da Pluggy por item (aplicações novas: 1 hora; pedir antes disso retorna `409` e o resultado é `skipped_too_soon`, sem tratar como falha). Rode o SQL abaixo uma única vez no SQL Editor do Supabase, substituindo o placeholder pelo mesmo valor de `CRON_SECRET` configurado na Vercel:
+
+```sql
+-- Reconciliação agendada da muse-finance-api (issue #1).
+-- Rode uma única vez no SQL Editor do Supabase.
+
+-- 1) Extensões: pg_cron agenda, pg_net faz a chamada HTTP.
+create extension if not exists pg_cron;
+create extension if not exists pg_net;
+
+-- 2) Guarda o CRON_SECRET no Vault (não fica em texto puro no job).
+--    Substitua o placeholder pelo MESMO valor configurado na Vercel.
+--    Rode uma única vez; para trocar o valor depois, use vault.update_secret.
+select vault.create_secret('SUBSTITUA_PELO_MESMO_CRON_SECRET_DA_VERCEL', 'finance_api_cron_secret');
+
+-- 3) Job de hora em hora (minuto 5, horário UTC) chamando o endpoint.
+--    O timeout de 55s cobre a espera pela coleta da Pluggy (até ~40s).
+select cron.schedule(
+  'finance-api-reconcile',
+  '5 * * * *',
+  $$
+  select net.http_post(
+    url := 'https://muse-finance-api-eta.vercel.app/cron/reconcile',
+    headers := jsonb_build_object(
+      'Content-Type', 'application/json',
+      'Authorization', 'Bearer ' || (
+        select decrypted_secret
+        from vault.decrypted_secrets
+        where name = 'finance_api_cron_secret'
+      )
+    ),
+    body := '{}'::jsonb,
+    timeout_milliseconds := 55000
+  ) as request_id;
+  $$
+);
+
+-- Verificação (rode quando quiser conferir):
+--   select jobid, jobname, schedule, active from cron.job;
+--   select * from cron.job_run_details order by start_time desc limit 10;
+--   select * from net._http_response order by created desc limit 10;
+--   (cada execução também é registrada em public.webhook_events
+--    com event_type = 'cron/reconcile')
+
+-- Para remover o job:
+--   select cron.unschedule('finance-api-reconcile');
+```
+
+Ressalvas do cron do Supabase: os horários do `pg_cron` são sempre UTC; no plano gratuito, o projeto pausa após cerca de 7 dias sem atividade e o cron para junto (nesta API o banco é usado o tempo todo, então o risco é baixo); e o `pg_cron` não tem retry nem alerta de falha — a repetição de hora em hora e o registro de cada execução em `webhook_events` cobrem o básico.
+
+### Redundância: cron diário da Vercel
+
+O `vercel.json` também agenda a reconciliação uma vez por dia (`0 9 * * *` UTC, ou seja, entre 06:00 e 06:59 em São Paulo), como rede de segurança caso o job do Supabase pare. No plano Hobby da Vercel, cron jobs rodam no máximo uma vez por dia, em qualquer minuto dentro da hora agendada; uma expressão mais frequente faz o deploy falhar. Chamadas sobrepostas dos dois agendadores são inofensivas: a Pluggy responde `409` e o resultado é `skipped_too_soon`.
+
+A resposta traz o resultado por item (`outcome`): `updated`, `skipped_too_soon`, `pending`, `needs_attention` (MFA ou credenciais — só o usuário resolve, no portal Meu Pluggy) ou `error`. Uma falha em um item não impede os demais, e cada execução é registrada em `webhook_events` com `event_type = 'cron/reconcile'`.
+
 ## Categorização
 
 Regras ativas em `categorization_rules` são avaliadas em ordem de `priority` crescente e depois `id`. `match_field` aceita `descricao`, `estabelecimento`, `origem`, `tipo` ou `keyword` (descrição e estabelecimento); `match_type` aceita `contains`, `equals` ou `starts_with`. A comparação ignora caixa e acentos. Antes das regras do banco, a API aplica exclusões e categorias fixas sugeridas para o MeuPluggy. Em seguida são consultadas subcategoria, categoria e categoria do estabelecimento retornadas pela Pluggy; valores desconhecidos tornam-se `Outros`. O banco aceita as categorias existentes e as categorias `Excluir`, `Aluguel`, `Escola`, `Dízimo`, `Gás`, `Transporte escolar`, `Faculdade`, `Telefone`, `Assinaturas` e `Jogos`.

@@ -21,3 +21,21 @@ export const webhookAuth: RequestHandler = (request, response, next) => {
   }
   next();
 };
+/**
+ * Autenticação do endpoint de reconciliação agendada: exige
+ * `Authorization: Bearer <CRON_SECRET>`. O agendador principal é o cron do
+ * Supabase (lê o segredo do Vault); o cron da Vercel envia o mesmo cabeçalho
+ * automaticamente. Diferente do webhook,
+ * aqui a ausência do segredo fecha o endpoint (fail-closed): sem CRON_SECRET
+ * ninguém chama a reconciliação.
+ */
+export const cronAuth: RequestHandler = (request, response, next) => {
+  const secret = process.env.CRON_SECRET;
+  const match = /^Bearer\s+(\S+)$/i.exec(request.header('Authorization') ?? '');
+  if (!secret || !match?.[1] || !secureEquals(match[1], secret)) {
+    if (!secret) console.error('CRON_SECRET não configurado; reconciliação recusada');
+    response.status(401).json({ error: 'Unauthorized' });
+    return;
+  }
+  next();
+};
