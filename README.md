@@ -75,7 +75,7 @@ curl -X POST "https://SEU-DOMINIO/sync/item/ITEM_UUID" -H "Authorization: Bearer
 
 ## Categorização
 
-Regras ativas em `categorization_rules` são avaliadas em ordem de `priority` crescente e depois `id`. `match_field` aceita `descricao`, `estabelecimento`, `origem`, `tipo` ou `keyword` (descrição e estabelecimento); `match_type` aceita `contains`, `equals` ou `starts_with`. A comparação ignora caixa e acentos. Em seguida são consultadas subcategoria, categoria e categoria do estabelecimento retornadas pela Pluggy; valores desconhecidos tornam-se `Outros`. Somente as 12 categorias oficiais são aceitas pelo banco e pelo código.
+Regras ativas em `categorization_rules` são avaliadas em ordem de `priority` crescente e depois `id`. `match_field` aceita `descricao`, `estabelecimento`, `origem`, `tipo` ou `keyword` (descrição e estabelecimento); `match_type` aceita `contains`, `equals` ou `starts_with`. A comparação ignora caixa e acentos. Antes das regras do banco, a API aplica exclusões e categorias fixas sugeridas para o MeuPluggy. Em seguida são consultadas subcategoria, categoria e categoria do estabelecimento retornadas pela Pluggy; valores desconhecidos tornam-se `Outros`. O banco aceita as categorias existentes e as categorias `Excluir`, `Aluguel`, `Escola`, `Dízimo`, `Gás`, `Transporte escolar`, `Faculdade`, `Telefone`, `Assinaturas` e `Jogos`.
 
 Exemplo no SQL Editor:
 

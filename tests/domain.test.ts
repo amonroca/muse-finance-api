@@ -15,6 +15,20 @@ describe('categorização', () => {
     expect(categorize(transaction, [{ ...rule, id: 2, priority: 2, target_category: 'Outros' }, rule], [])).toBe('Farmácia');
     expect(categorize(transaction, [{ ...rule, active: false }], [])).toBe('Outros');
   });
+  it('exclui Pix proprio e rendimentos', () => {
+    expect(categorize({ ...transaction, descricao: 'PIX ENVIADO AMON GOES ROCA' }, [], [])).toBe('Excluir');
+    expect(categorize({ ...transaction, descricao: 'CRED PIX CHAVE' }, [], [])).toBe('Excluir');
+  });
+  it('exclui pagamentos de fatura sem excluir outros boletos', () => {
+    expect(categorize({ ...transaction, descricao: 'PAGAMENTO DE BOLETO', origem: 'conta_corrente', valor_centavos: 282742 }, [], [])).toBe('Excluir');
+    expect(categorize({ ...transaction, descricao: 'PGTO.BOLETO REGISTRADO', origem: 'cartao_credito', valor_centavos: 282742 }, [], [])).toBe('Excluir');
+    expect(categorize({ ...transaction, descricao: 'PAGAMENTO DE BOLETO', origem: 'conta_corrente', valor_centavos: 15000 }, [], [])).not.toBe('Excluir');
+  });
+  it('aplica categorias sugeridas antes da classificacao da Pluggy', () => {
+    expect(categorize({ ...transaction, descricao: 'COMPRA ASSAI ATACADISTA' }, [], ['Shopping'])).toBe('Mercado');
+    expect(categorize({ ...transaction, descricao: 'APPLE.COM/BILL' }, [], ['Shopping'])).toBe('Assinaturas');
+    expect(categorize({ ...transaction, descricao: 'PLAYSTATION NETWORK' }, [], ['Shopping'])).toBe('Jogos');
+  });
 });
 
 describe('normalização', () => {

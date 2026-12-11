@@ -26,7 +26,17 @@ create table if not exists public.transactions (
             'Casa',
             'Saúde',
             'Educação',
-            'Outros'
+            'Outros',
+            'Excluir',
+            'Aluguel',
+            'Escola',
+            'Dízimo',
+            'Gás',
+            'Transporte escolar',
+            'Faculdade',
+            'Telefone',
+            'Assinaturas',
+            'Jogos'
         )
     ),
     tipo text not null check (tipo in ('debito', 'credito')),
@@ -81,7 +91,17 @@ create table if not exists public.categorization_rules (
             'Casa',
             'Saúde',
             'Educação',
-            'Outros'
+            'Outros',
+            'Excluir',
+            'Aluguel',
+            'Escola',
+            'Dízimo',
+            'Gás',
+            'Transporte escolar',
+            'Faculdade',
+            'Telefone',
+            'Assinaturas',
+            'Jogos'
         )
     ),
     active boolean not null default true,

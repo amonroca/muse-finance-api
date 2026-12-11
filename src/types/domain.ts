@@ -1,4 +1,8 @@
-export const categories = ['Mercado', 'Restaurante', 'Delivery', 'Combustível', 'Farmácia', 'Transporte', 'Lazer', 'Compras', 'Casa', 'Saúde', 'Educação', 'Outros'] as const;
+export const categories = [
+  'Mercado', 'Restaurante', 'Delivery', 'Combustível', 'Farmácia', 'Transporte', 'Lazer',
+  'Compras', 'Casa', 'Saúde', 'Educação', 'Outros', 'Excluir', 'Aluguel', 'Escola',
+  'Dízimo', 'Gás', 'Transporte escolar', 'Faculdade', 'Telefone', 'Assinaturas', 'Jogos'
+] as const;
 export type Category = typeof categories[number];
 export type Origin = 'conta_corrente' | 'cartao_credito';
 export type TransactionType = 'debito' | 'credito';

@@ -11,7 +11,44 @@ const categoryMap: Record<string, Category> = {
   'health': 'Saúde', 'healthcare': 'Saúde', 'education': 'Educação'
 };
 
-export function categorize(transaction: Pick<Transaction, 'descricao' | 'estabelecimento' | 'origem' | 'tipo'>, rules: Rule[], pluggyCategories: (string | null | undefined)[]): Category {
+const builtInCategories: Array<{ patterns: string[]; category: Category }> = [
+  { patterns: ['AMON GOES ROCA', 'CRED PIX CHAVE', 'RENTAB.INVEST', 'AJUSTE CRED'], category: 'Excluir' },
+  { patterns: ['PJBANK'], category: 'Aluguel' },
+  { patterns: ['ISAAC'], category: 'Escola' },
+  { patterns: ['ASSOC. BRAS', 'IGREJA DE JESUS'], category: 'Dízimo' },
+  { patterns: ['COMGAS'], category: 'Gás' },
+  { patterns: ['ARIANA SUELLEN'], category: 'Transporte escolar' },
+  { patterns: ['BYU PATHWAY'], category: 'Faculdade' },
+  { patterns: ['FUNDACAO PARA O VESTI'], category: 'Educação' },
+  { patterns: ['CLARO'], category: 'Telefone' },
+  { patterns: ['ASSAI', 'MARIA DOS PAES', 'M.M FRANSANO'], category: 'Mercado' },
+  { patterns: ['UBER'], category: 'Transporte' },
+  { patterns: ['SHOPEE', 'MODA MUNDIAL'], category: 'Compras' },
+  { patterns: ['INGRESSE'], category: 'Lazer' },
+  { patterns: ['SPOTIFY', 'APPLE.COM/BILL'], category: 'Assinaturas' },
+  { patterns: ['PLAYSTATION', 'FORTNITE', 'MICROSOFT', 'NINTENDO'], category: 'Jogos' }
+];
+
+export function categorize(
+  transaction: Pick<Transaction, 'descricao' | 'estabelecimento' | 'origem' | 'tipo'> & Partial<Pick<Transaction, 'valor_centavos'>>,
+  rules: Rule[],
+  pluggyCategories: (string | null | undefined)[]
+): Category {
+  const description = normalize(transaction.descricao);
+
+  if (
+    ['PAGAMENTO DE BOLETO', 'PGTO.BOLETO REGISTRADO'].some((pattern) => description.includes(normalize(pattern)))
+  ) {
+    if (
+      transaction.origem === 'cartao_credito'
+      || (transaction.origem === 'conta_corrente' && transaction.valor_centavos === 282742)
+    ) return 'Excluir';
+  }
+
+  for (const entry of builtInCategories) {
+    if (entry.patterns.some((pattern) => description.includes(normalize(pattern)))) return entry.category;
+  }
+
   for (const rule of [...rules].filter((entry) => entry.active).sort ( (left, right) => left.priority - right.priority || left.id - right.id)) {
     const values = rule.match_field === 'keyword' ? [transaction.descricao, transaction.estabelecimento ?? ''] : [transaction[rule.match_field] ?? ''];
     const pattern = normalize(rule.pattern);
