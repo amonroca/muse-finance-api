@@ -65,7 +65,7 @@ No dashboard da Pluggy, configure a URL pública HTTPS `https://SEU-DOMINIO/webh
 
 Os eventos `item/created`, `item/updated`, `transactions/created` e `transactions/updated` consultam o item e sincronizam todas as páginas das contas correntes e cartões de crédito. O servidor obtém uma API key em `/auth`, renova antecipadamente e tenta novamente uma vez após `401`. Upserts pelo ID tornam reentregas idempotentes. Eventos não tratados são registrados como `ignored`; `transactions/deleted` e `item/deleted` **não removem** registros, exigindo reconciliação operacional. A tabela de logs registra cada tentativa, inclusive reentregas e falhas.
 
-O processamento é síncrono e só responde `200` após concluir; erros retornam `500` para permitir novas tentativas. A Pluggy espera uma resposta em até 10 segundos e pode reenviar o evento se uma sincronização completa demorar mais, inclusive antes do limite da Vercel. Para produção com histórico grande ou alta frequência, implemente uma fila durável e um worker independente: persistir o trabalho antes de responder `202`, com tentativas e monitoramento. Não execute trabalho em background após responder em uma função serverless. Valores não BRL ou com fração de centavo são rejeitados em vez de convertidos silenciosamente; falhas e timeouts exigem monitoramento e eventual sincronização manual.
+O processamento é síncrono e só responde `200` após concluir; erros retornam `500` para permitir novas tentativas. A Pluggy espera uma resposta em até 10 segundos e pode reenviar o evento se uma sincronização completa demorar mais, inclusive antes do limite da Vercel. Para produção com histórico grande ou alta frequência, implemente uma fila durável e um worker independente: persistir o trabalho antes de responder `202`, com tentativas e monitoramento. Não execute trabalho em background após responder em uma função serverless. Transações em USD são convertidas para BRL usando a cotação PTAX da data ou do último dia útil anterior, e o payload original é preservado em `raw_payload`; outros formatos de moeda não são suportados. Frações de centavo são rejeitadas. Falhas e timeouts exigem monitoramento e eventual sincronização manual.
 
 Sincronização sob demanda:
 
@@ -88,14 +88,25 @@ Mudanças em regras são aplicadas na próxima sincronização; elas não recate
 
 ## Polling de transações
 
-```sh
-curl -G "https://SEU-DOMINIO/transacoes" \
-	-H "Authorization: Bearer SEU_TOKEN" \
-	--data-urlencode "desde=2026-12-09T00:00:00-03:00" \
-	--data-urlencode "limite=100"
+Primeira chamada, usando uma janela inicial inclusiva:
+
+```powershell
+Invoke-RestMethod `
+  -Uri "https://SEU-DOMINIO/transacoes?desde=2026-11-27T00%3A00%3A00-03%3A00&limite=100" `
+  -Headers @{ Authorization = "Bearer SEU_TOKEN" }
 ```
 
-`desde` deve ser ISO 8601 com fuso e é **inclusivo** (`>=`): isso devolve também todos os registros na fronteira, portanto o Muse deve deduplicar por `id`. `limite` é inteiro de 1 a 500, padrão 100. Sem `desde` ou cursor, são devolvidos os `limite` registros mais recentes, em ordem crescente, e `cursor` é `null`; para percorrer o histórico, forneça uma data inicial. Ao receber um cursor não nulo, envie-o como `cursor` na próxima requisição, até receber `null`; pode omitir `desde` nas páginas seguintes. O cursor preserva a precisão do PostgreSQL e o desempate por ID. A saída usa `America/Sao_Paulo` (atualmente `-03:00`; datas históricas podem ter outro offset por horário de verão).
+Enquanto `cursor` não for `null`, faça outra chamada enviando exatamente o valor recebido:
+
+```powershell
+Invoke-RestMethod `
+  -Uri "https://SEU-DOMINIO/transacoes?cursor=CURSOR_RECEBIDO&limite=100" `
+  -Headers @{ Authorization = "Bearer SEU_TOKEN" }
+```
+
+Não envie `desde` nas chamadas seguintes quando iniciar a primeira chamada com `desde`: o cursor já conserva essa data. Se preferir repetir `desde`, envie o mesmo valor exato usado na primeira chamada. Não envie um novo `desde` diferente durante a mesma sequência.
+
+`desde` deve ser ISO 8601 com fuso e é **inclusivo** (`>=`): retorna também os registros exatamente na fronteira, portanto o cliente deve deduplicar por `id`. `limite` é inteiro de 1 a 500, padrão 100. Sem `desde` e sem `cursor`, a API devolve os `limite` registros mais recentes em ordem crescente, mas não cria cursor. Para iniciar o histórico a partir de 27/11/2026, use a primeira chamada acima. A resposta contém `transacoes` e `cursor`; continue até `cursor` ser `null`. O cursor preserva a precisão do PostgreSQL e o desempate por ID.
 
 O cursor não cria um snapshot: inserções retroativas, alterações de transações antigas e exclusões não são um feed de mudanças. Um polling baseado apenas na última `data_hora` não consegue detectar esses casos. Para evitar perdas, o Muse deve consultar periodicamente uma janela de sobreposição suficiente e fazer upsert por ID; para garantias completas é necessário implementar um feed baseado em alterações e tombstones. O valor de `data_hora` exposto tem precisão de milissegundos; o cursor conserva a precisão original.
 
