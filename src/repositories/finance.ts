@@ -127,4 +127,16 @@ export class FinanceRepository {
     if (error) throw error;
     return data as ItemHealthRecord[];
   }
+
+  async getExchangeRate(date: string): Promise<string | null> {
+    const { data, error } = await supabase().from('exchange_rate_cache')
+      .select('cotacao_venda').eq('data', date).maybeSingle();
+    if (error) throw error;
+    return data?.cotacao_venda ?? null;
+  }
+  async saveExchangeRate(date: string, rate: string): Promise<void> {
+    const { error } = await supabase().from('exchange_rate_cache')
+      .upsert({ data: date, cotacao_venda: rate }, { onConflict: 'data', ignoreDuplicates: true });
+    if (error) throw error;
+  }
 }

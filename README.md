@@ -126,6 +126,8 @@ Os eventos `item/created`, `item/updated`, `transactions/created` e `transaction
 
 O processamento é síncrono e só responde `200` após concluir; erros retornam `500` para permitir novas tentativas. A Pluggy espera uma resposta em até 10 segundos e pode reenviar o evento se uma sincronização completa demorar mais, inclusive antes do limite da Vercel. Para produção com histórico grande ou alta frequência, implemente uma fila durável e um worker independente: persistir o trabalho antes de responder `202`, com tentativas e monitoramento. Não execute trabalho em background após responder em uma função serverless. Transações em USD são convertidas para BRL usando a cotação PTAX da data ou do último dia útil anterior, e o payload original é preservado em `raw_payload`; outros formatos de moeda não são suportados. Frações de centavo são rejeitadas. Falhas e timeouts exigem monitoramento e eventual sincronização manual.
 
+As cotações PTAX obtidas com sucesso são armazenadas por data no Supabase e reutilizadas entre invocações. Para ativar o cache persistente, execute [sql/007_exchange_rate_cache.sql](sql/007_exchange_rate_cache.sql) no SQL Editor do Supabase. Sem a migração ou se o cache estiver indisponível, a conversão continua consultando o BCB e usando o cache em memória, com warning no log; cotações indisponíveis não são armazenadas.
+
 Sincronização sob demanda:
 
 ```sh
