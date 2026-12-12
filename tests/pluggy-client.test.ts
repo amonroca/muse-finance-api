@@ -70,6 +70,30 @@ describe('cliente Pluggy', () => {
       expect(fetchMock).toHaveBeenCalledTimes(3);
     });
 
+    it('repete timeout durante a leitura do corpo da resposta', async () => {
+      const resposta = Response.json({ id: 'item', status: 'UPDATED' });
+      vi.spyOn(resposta, 'json').mockRejectedValueOnce(new DOMException('timeout', 'AbortError'));
+      const fetchMock = vi.fn()
+        .mockResolvedValueOnce(Response.json({ apiKey: 'chave-teste' }))
+        .mockResolvedValueOnce(resposta)
+        .mockResolvedValueOnce(Response.json({ id: 'item', status: 'UPDATED' }));
+      vi.stubGlobal('fetch', fetchMock);
+      const resultado = new PluggyClient().itemStatus('item');
+      await vi.runAllTimersAsync();
+      await expect(resultado).resolves.toMatchObject({ status: 'UPDATED' });
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+    });
+
+    it('não repete falhas de rede que não sejam timeout', async () => {
+      const erro = new TypeError('falha de rede');
+      const fetchMock = vi.fn()
+        .mockResolvedValueOnce(Response.json({ apiKey: 'chave-teste' }))
+        .mockRejectedValueOnce(erro);
+      vi.stubGlobal('fetch', fetchMock);
+      await expect(new PluggyClient().itemStatus('item')).rejects.toBe(erro);
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+    });
+
     it('não repete erro 400', async () => {
       const fetchMock = vi.fn()
         .mockResolvedValueOnce(Response.json({ apiKey: 'chave-teste' }))
