@@ -191,7 +191,19 @@ Os valores detalhados (`boleto`, `ted`, `tarifa`, `saque`, `convenio`) só apare
 
 `estabelecimento` é `merchant.name` quando existe; sem ele, em débito, é o nome do recebedor (`paymentData.receiver.name`, com trim e teto de 120 caracteres) — é o que identifica Pix, boleto, TED e convênio. Em crédito fica nulo, porque o recebedor é o próprio usuário. Só o nome é gravado, nunca documento (CPF/CNPJ). Preencher o estabelecimento **não muda a categorização**: as camadas por documento/CNAE/memória e o fallback continuam enxergando só `merchant.name`, e o nome do recebedor não vira chave de memória.
 
-**Ordem de ativação:** primeiro o cliente (Controle de Gastos e regras de importação) conhecendo os valores novos, depois a migração [sql/010_forma_pagamento_detalhada.sql](sql/010_forma_pagamento_detalhada.sql) no SQL Editor do Supabase, e só então o merge/deploy da API (o deploy da Vercel é automático). Se a API subir antes da migração, o sync não quebra: o upsert detecta a rejeição do check antigo, regrava o lote com as formas detalhadas como `debito` e registra um warning; quando a migração rodar, o próximo sync corrige os valores. A migração é idempotente e pode ser executada novamente. Transações antigas são corrigidas conforme voltam a passar pelo sync (janelas de webhook/reconciliação); a reclassificação do histórico completo a partir do `raw_payload` é uma fase separada.
+**Ordem de ativação:** primeiro o cliente (Controle de Gastos e regras de importação) conhecendo os valores novos, depois a migração [sql/010_forma_pagamento_detalhada.sql](sql/010_forma_pagamento_detalhada.sql) no SQL Editor do Supabase, e só então o merge/deploy da API (o deploy da Vercel é automático). Se a API subir antes da migração, o sync não quebra: o upsert detecta a rejeição do check antigo, regrava o lote com as formas detalhadas como `debito` e registra um warning; quando a migração rodar, o próximo sync corrige os valores. A migração é idempotente e pode ser executada novamente. Transações antigas são corrigidas conforme voltam a passar pelo sync (janelas de webhook/reconciliação); o histórico completo é corrigido pelo modo `--forma-estabelecimento` do script de reclassificação, descrito a seguir.
+
+### Reclassificação histórica de forma e estabelecimento (fase 3)
+
+O script de reclassificação tem um modo separado que corrige **só** `forma_pagamento` e `estabelecimento` do histórico, a partir do `raw_payload` já salvo e com a mesma função de derivação do sync. Ele não instancia o categorizador, não lê regras de categoria e o update grava somente essas duas colunas — categoria, inclusive correção manual, fica intocada (o risco de sobrescrever correção manual é da issue #17 e pertence ao modo padrão do script, ver abaixo). Guardas: linha sem `raw_payload` é pulada e contada, nunca recalculada nem apagada; linha excluída (tombstone) é pulada e contada; estabelecimento já preenchido nunca é sobrescrito, só nulo é preenchido, e derivado divergente de um valor já gravado vira alerta no relatório. A paginação é por cursor `(data_hora, id)` e a operação é idempotente.
+
+Ordem de execução (gates): dry-run, aprovação do relatório, `--apply`, dry-run de novo com zero mudanças como prova de idempotência. O relatório tem só contagens — transições de forma, estabelecimento preenchido por forma, alertas, quebra por ano-mês — sem nome de recebedor, documento ou descrição. Pré-requisitos: migrações `sql/009` e `sql/010` aplicadas e as variáveis do Supabase no `.env` local. **Prazo:** rode antes de a retenção de 90 dias começar a expurgar o `raw_payload`, por volta de março/2027; linha com payload expurgado fica como está para sempre.
+
+```sh
+npm run reclassify -- --forma-estabelecimento           # dry-run: só o relatório
+npm run reclassify -- --forma-estabelecimento --apply   # grava, após aprovar o relatório
+npm run reclassify -- --forma-estabelecimento           # de novo: zero mudanças
+```
 
 ## Reconciliação agendada
 
@@ -336,6 +348,8 @@ npm run reclassify                 # dry-run
 npm run reclassify -- --apply      # grava as mudanças
 npm run reclassify -- --sem-brasilapi   # usa só o cache de CNPJ existente
 ```
+
+**Atenção:** esse modo padrão recategoriza o histórico inteiro e sobrescreve correção manual de categoria — é o risco aberto da issue #17. Ele não é a fase 3 da issue #10; para corrigir só forma de pagamento e estabelecimento do histórico, sem tocar categoria, use o modo `--forma-estabelecimento` descrito em [Forma de pagamento e estabelecimento](#forma-de-pagamento-e-estabelecimento-issue-10).
 
 Confirmações feitas na fila de revisão também valem para o histórico na próxima sincronização completa (sync manual), que recategoriza tudo; webhook e reconciliação recategorizam apenas as suas janelas (45 e 90 dias). O script é só para aplicar de imediato e enxergar o impacto antes.
 

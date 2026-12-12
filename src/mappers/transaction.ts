@@ -38,29 +38,73 @@ export function saoPauloTime(value: string): string {
 /** Teto do nome do recebedor gravado em `estabelecimento` (issue #10). */
 const RECEIVER_NAME_MAX_LENGTH = 120;
 
+function asRecord(value: unknown): Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : {};
+}
+
+function asString(value: unknown): string {
+  return typeof value === 'string' ? value : '';
+}
+
+export interface FormaEstabelecimento {
+  forma_pagamento: PaymentMethod;
+  estabelecimento: string | null;
+  /** Só merchant.name: é o que a categorização enxerga (issue #10). */
+  merchantName: string | null;
+}
+
 /**
- * Forma de pagamento a partir de operationType/paymentMethod da Pluggy
- * (issue #10), sempre com match exato ou prefixo controlado — substring
- * solta classificava CASHBACK como dinheiro. Compras de cartão de
- * crédito são `cartao` pela origem, como sempre. Os valores detalhados
- * (boleto/ted/tarifa/saque/convenio) só valem para débito em conta;
- * crédito mantém o comportamento anterior (pix/dinheiro ou fallback
- * `debito`), sem valor novo inventado. PAGAMENTO, OUTROS,
- * OPERACAO_CREDITO e o resto caem no fallback `debito`.
+ * Deriva forma_pagamento e estabelecimento do payload bruto da Pluggy
+ * (issue #10). Função pura e única fonte da regra: o sync
+ * (mapTransaction) e a reclassificação histórica da fase 3
+ * (scripts/reclassify-history.ts --forma-estabelecimento) usam esta
+ * mesma derivação, sem lógica duplicada.
+ *
+ * Forma: match exato ou prefixo controlado de operationType/
+ * paymentMethod — substring solta classificava CASHBACK como dinheiro.
+ * Compras de cartão de crédito são `cartao` pela origem, como sempre.
+ * Os valores detalhados (boleto/ted/tarifa/saque/convenio) só valem
+ * para débito em conta; crédito mantém o comportamento anterior
+ * (pix/dinheiro ou fallback `debito`), sem valor novo inventado.
+ * PAGAMENTO, OUTROS, OPERACAO_CREDITO e o resto caem no fallback
+ * `debito`.
+ *
+ * Estabelecimento: merchant.name primeiro; sem ele, em débito, o nome
+ * do recebedor (Pix/boleto/TED/convênio), com trim e teto de tamanho.
+ * Em crédito o recebedor é o próprio usuário, então fica nulo. Só o
+ * nome é lido, nunca documento.
  */
-function paymentMethod(raw: PluggyTransaction, origin: Transaction['origem'], tipo: Transaction['tipo']): PaymentMethod {
-  if (origin === 'cartao_credito') return 'cartao';
-  const operation = (raw.operationType ?? '').trim().toUpperCase();
-  const method = (raw.paymentData?.paymentMethod ?? '').trim().toUpperCase();
-  if (operation === 'PIX' || method === 'PIX') return 'pix';
-  if (operation === 'CASH' || method === 'CASH') return 'dinheiro';
-  if (tipo !== 'debito') return 'debito';
-  if (operation === 'BOLETO' || method === 'BOLETO') return 'boleto';
-  if (operation === 'TED' || operation === 'DOC' || method === 'TED' || method === 'DOC') return 'ted';
-  if (operation === 'CONVENIO_ARRECADACAO') return 'convenio';
-  if (operation === 'SAQUE') return 'saque';
-  if (operation === 'TARIFA' || operation.startsWith('TARIFA_')) return 'tarifa';
-  return 'debito';
+export function deriveFormaEstabelecimento(
+  rawPayload: unknown,
+  origem: Transaction['origem'],
+  tipo: Transaction['tipo']
+): FormaEstabelecimento {
+  const raw = asRecord(rawPayload);
+  const paymentData = asRecord(raw.paymentData);
+  const merchantName = asString(asRecord(raw.merchant).name).trim() || null;
+  const receiverName = tipo === 'debito'
+    ? asString(asRecord(paymentData.receiver).name).trim().slice(0, RECEIVER_NAME_MAX_LENGTH) || null
+    : null;
+  const estabelecimento = merchantName ?? receiverName;
+
+  if (origem === 'cartao_credito') {
+    return { forma_pagamento: 'cartao', estabelecimento, merchantName };
+  }
+  const operation = asString(raw.operationType).trim().toUpperCase();
+  const method = asString(paymentData.paymentMethod).trim().toUpperCase();
+  let forma_pagamento: PaymentMethod = 'debito';
+  if (operation === 'PIX' || method === 'PIX') forma_pagamento = 'pix';
+  else if (operation === 'CASH' || method === 'CASH') forma_pagamento = 'dinheiro';
+  else if (tipo === 'debito') {
+    if (operation === 'BOLETO' || method === 'BOLETO') forma_pagamento = 'boleto';
+    else if (operation === 'TED' || operation === 'DOC' || method === 'TED' || method === 'DOC') forma_pagamento = 'ted';
+    else if (operation === 'CONVENIO_ARRECADACAO') forma_pagamento = 'convenio';
+    else if (operation === 'SAQUE') forma_pagamento = 'saque';
+    else if (operation === 'TARIFA' || operation.startsWith('TARIFA_')) forma_pagamento = 'tarifa';
+  }
+  return { forma_pagamento, estabelecimento, merchantName };
 }
 
 export function mapTransaction(raw: PluggyTransaction, account: Account, itemId: string, rules: Rule[], rawPayload: unknown = raw): Transaction {
@@ -71,19 +115,13 @@ export function mapTransaction(raw: PluggyTransaction, account: Account, itemId:
   const installment = raw.creditCardMetadata?.installmentNumber;
   const total = raw.creditCardMetadata?.totalInstallments;
   const validInstallments = origin === 'cartao_credito' && installment && total && installment > 0 && total > 1 && installment <= total;
-  // Estabelecimento (issue #10): merchant.name primeiro; sem ele, em
-  // débito, o nome do recebedor (Pix/boleto/TED/convênio). Em crédito o
-  // recebedor é o próprio usuário, então fica nulo. Só nome, nunca
-  // documento.
-  const merchantName = raw.merchant?.name?.trim() || null;
-  const receiverName = tipo === 'debito'
-    ? raw.paymentData?.receiver?.name?.trim().slice(0, RECEIVER_NAME_MAX_LENGTH) || null
-    : null;
+  const { forma_pagamento, estabelecimento, merchantName } =
+    deriveFormaEstabelecimento(raw, origin, tipo);
   const base = {
     id: `pluggy-tx-${raw.id}`, external_id: raw.id, item_id: itemId, account_id: account.id,
-    data_hora: raw.date, descricao: raw.description, estabelecimento: merchantName ?? receiverName,
+    data_hora: raw.date, descricao: raw.description, estabelecimento,
     valor_centavos: toCents(raw.amount), origem: origin,
-    forma_pagamento: paymentMethod(raw, origin, tipo),
+    forma_pagamento,
     tipo,
     parcela_atual: validInstallments ? installment : null, parcela_total: validInstallments ? total : null,
     raw_payload: rawPayload

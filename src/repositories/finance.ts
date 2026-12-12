@@ -1,5 +1,8 @@
 import { supabase } from '../db/supabase';
-import { Category, CnpjCacheEntry, DeletedTransaction, MemoryEntry, Rule, Transaction } from '../types/domain';
+import { Category, CnpjCacheEntry, DeletedTransaction, MemoryEntry, PaymentMethod, Rule, Transaction } from '../types/domain';
+import type {
+  FormaEstabelecimentoCursor, FormaEstabelecimentoRow
+} from '../services/reclassify-forma-estabelecimento';
 import { OAuthTokenRecord } from '../services/oauth';
 import { ItemHealthRecord } from '../services/item-health';
 
@@ -165,6 +168,48 @@ export class FinanceRepository {
   }
   async updateCategory(id: string, categoria: Category): Promise<void> {
     const { error } = await supabase().from('transactions').update({ categoria }).eq('id', id);
+    if (error) throw error;
+  }
+  /**
+   * Página do histórico após o cursor (data_hora, id), para a fase 3
+   * da issue #10. Cursor em vez de offset: sync concorrente inserindo
+   * linhas não faz a paginação pular nem repetir registros. Select só
+   * das colunas que a derivação e as guardas usam.
+   */
+  async transactionsPageAfter(
+    cursor: FormaEstabelecimentoCursor | null,
+    limit: number
+  ): Promise<FormaEstabelecimentoRow[]> {
+    let query = supabase().from('transactions')
+      .select('id, data_hora, origem, tipo, forma_pagamento, estabelecimento, raw_payload, excluida_em')
+      .order('data_hora', { ascending: true }).order('id', { ascending: true })
+      .limit(limit);
+    if (cursor) {
+      query = query.or(
+        `data_hora.gt."${cursor.data_hora}",`
+        + `and(data_hora.eq."${cursor.data_hora}",id.gt."${cursor.id}")`
+      );
+    }
+    const { data, error } = await query;
+    if (error) throw error;
+    return data as FormaEstabelecimentoRow[];
+  }
+  /**
+   * Único update da fase 3 da issue #10: grava somente
+   * forma_pagamento e estabelecimento. Categoria nunca entra aqui —
+   * é a garantia estrutural contra sobrescrever correção manual
+   * (issue #17).
+   */
+  async updateFormaEstabelecimento(
+    id: string,
+    valores: { forma_pagamento: PaymentMethod; estabelecimento: string | null }
+  ): Promise<void> {
+    const { error } = await supabase().from('transactions')
+      .update({
+        forma_pagamento: valores.forma_pagamento,
+        estabelecimento: valores.estabelecimento
+      })
+      .eq('id', id);
     if (error) throw error;
   }
 
