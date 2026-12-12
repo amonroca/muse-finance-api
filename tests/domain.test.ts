@@ -23,9 +23,16 @@ describe('categorização', () => {
     expect(categorize({ ...transaction, descricao: 'CRED PIX CHAVE' }, [], [])).toBe('Excluir');
   });
   it('exclui pagamentos de fatura sem excluir outros boletos', () => {
-    expect(categorize({ ...transaction, descricao: 'PAGAMENTO DE BOLETO', origem: 'conta_corrente', valor_centavos: 282742 }, [], [])).toBe('Excluir');
+    expect(categorize({ ...transaction, descricao: 'Pagamento de fatura do cartão de crédito', valor_centavos: 15000 }, [], [])).toBe('Excluir');
+    expect(categorize({ ...transaction, descricao: 'PGTO. BOLETO FATURA CARTAO', valor_centavos: 282742 }, [], [])).toBe('Excluir');
     expect(categorize({ ...transaction, descricao: 'PGTO.BOLETO REGISTRADO', origem: 'cartao_credito', valor_centavos: 282742 }, [], [])).toBe('Excluir');
+    expect(categorize({ ...transaction, descricao: 'PAGAMENTO DE BOLETO', origem: 'cartao_credito', valor_centavos: 15000 }, [], [])).toBe('Excluir');
     expect(categorize({ ...transaction, descricao: 'PAGAMENTO DE BOLETO', origem: 'conta_corrente', valor_centavos: 15000 }, [], [])).not.toBe('Excluir');
+    expect(categorize({ ...transaction, descricao: 'PAGAMENTO DE BOLETO', valor_centavos: 282742 }, [], [])).not.toBe('Excluir');
+    expect(categorize({ ...transaction, descricao: 'COMPRA LOJA', valor_centavos: 282742 }, [], [])).not.toBe('Excluir');
+    expect(categorize({ ...transaction, descricao: 'COMPRA CARTAO FATURA', valor_centavos: 282742 }, [], [])).not.toBe('Excluir');
+    expect(categorize({ ...transaction, descricao: 'PAGAMENTO FATURA CARTAO', tipo: 'credito' }, [], [])).not.toBe('Excluir');
+    expect(categorize({ ...transaction, descricao: 'PAGAMENTO FATURA DE AGUA' }, [], [])).not.toBe('Excluir');
   });
   it('aplica categorias sugeridas antes da classificacao da Pluggy', () => {
     expect(categorize({ ...transaction, descricao: 'COMPRA ASSAI ATACADISTA' }, [], ['Shopping'])).toBe('Mercado');
@@ -49,6 +56,24 @@ describe('normalização', () => {
 });
 
 describe('sincronização', () => {
+  it('classifica pagamentos de fatura e compras pelo conteúdo, não pelo valor', async () => {
+    const records = [
+      { id: 'fatura', description: 'PAGAMENTO FATURA CARTAO', amount: -150 },
+      { id: 'compra', description: 'COMPRA LOJA', amount: -2827.42 },
+      { id: 'boleto', description: 'PAGAMENTO DE BOLETO', amount: -2827.42 }
+    ].map((record) => ({ ...record, accountId: 'account', date: '2026-12-09T15:34:00Z', currencyCode: 'BRL', type: 'DEBIT' }));
+    const pluggy = {
+      assertItem: vi.fn(async () => undefined), accounts: vi.fn(async () => [{ id: 'account', type: 'BANK' }]),
+      transactions: async function* () { yield records; }
+    } as unknown as PluggyClient;
+    const upsert = vi.fn(async (_transactions: Transaction[]) => undefined);
+    const repository = { rules: vi.fn(async () => []), upsert, memoryEntries: vi.fn(async () => []), cnpjCacheEntries: vi.fn(async () => []) } as unknown as FinanceRepository;
+
+    await new SyncService(pluggy, repository).syncItem('item');
+
+    expect(upsert.mock.calls[0]?.[0].map(({ categoria }) => categoria)).toEqual(['Excluir', 'Outros', 'Outros']);
+  });
+
   it('conta inserções, alterações, inválidas e duplicadas no sync manual', async () => {
     const raw = (id: string, description: string) => ({
       id, accountId: 'account', date: '2026-12-09T15:34:00Z', description, amount: 12.34, currencyCode: 'BRL', type: 'DEBIT'

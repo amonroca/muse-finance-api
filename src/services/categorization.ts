@@ -29,6 +29,14 @@ const builtInCategories: Array<{ patterns: string[]; category: Category }> = [
   { patterns: ['PLAYSTATION', 'FORTNITE', 'MICROSOFT', 'NINTENDO'], category: 'Jogos' }
 ];
 
+export function isCardBillPayment(transaction: Pick<Transaction, 'descricao' | 'tipo'>): boolean {
+  const description = normalize(transaction.descricao);
+  return transaction.tipo === 'debito'
+    && /^(?:pagamento|pgto|pagto)\b/.test(description)
+    && /\bfatura\b/.test(description)
+    && /\bcartao\b/.test(description);
+}
+
 export function categorize(
   transaction: Pick<Transaction, 'descricao' | 'estabelecimento' | 'origem' | 'tipo'> & Partial<Pick<Transaction, 'valor_centavos'>>,
   rules: Rule[],
@@ -36,14 +44,13 @@ export function categorize(
 ): Category {
   const description = normalize(transaction.descricao);
 
+  if (isCardBillPayment(transaction)) return 'Excluir';
+
   if (
+    transaction.origem === 'cartao_credito'
+    &&
     ['PAGAMENTO DE BOLETO', 'PGTO.BOLETO REGISTRADO'].some((pattern) => description.includes(normalize(pattern)))
-  ) {
-    if (
-      transaction.origem === 'cartao_credito'
-      || (transaction.origem === 'conta_corrente' && transaction.valor_centavos === 282742)
-    ) return 'Excluir';
-  }
+  ) return 'Excluir';
 
   for (const entry of builtInCategories) {
     if (entry.patterns.some((pattern) => description.includes(normalize(pattern)))) return entry.category;

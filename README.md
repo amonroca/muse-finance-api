@@ -238,7 +238,9 @@ Ativação: execute [sql/005_item_health.sql](sql/005_item_health.sql) uma únic
 
 ## Categorização
 
-A categoria de cada débito é decidida em camadas por contraparte (issue #9), nesta ordem:
+Pagamentos identificados na descrição como fatura de cartão (débito com descrição iniciada por `pagamento`, `pgto` ou `pagto`, contendo `fatura` e `cartão`) são classificados como `Excluir`, independentemente do valor e da memória de contraparte. Boletos genéricos em conta corrente não são identificados como fatura apenas pelo valor; quando necessário, use uma regra de categorização ou a memória de contraparte.
+
+A categoria dos demais débitos é decidida em camadas por contraparte (issue #9), nesta ordem:
 
 1. **Memória por documento** — CPF/CNPJ do recebedor (`paymentData.receiver.documentNumber`, validado pelo dígito verificador) já confirmado uma vez em `counterparty_memory` decide para sempre, independente da descrição. Cobre bem Pix e boleto.
 2. **Sugestão por CNAE** — para CNPJ novo, a API consulta a [BrasilAPI](https://brasilapi.com.br) (dados abertos da Receita, sem chave) e sugere a categoria pelo CNAE principal (mapa inicial em `src/services/cnae.ts`: supermercado/atacado alimentício → `Mercado`, posto → `Combustível`, farmácia → `Farmácia`, restaurante → `Restaurante`, escola → `Educação` etc.; CNAEs ambíguos como banco e imobiliária não geram sugestão). Cada CNPJ é consultado **uma única vez** e fica em `cnpj_cache` para sempre, inclusive o resultado negativo. A sugestão é aplicada de imediato, mas nasce **não confirmada** na memória e aparece na fila de revisão até ser confirmada ou corrigida; a correção vira memória manual e prevalece. Falha transitória da BrasilAPI não é cacheada nem quebra a sincronização — a próxima camada decide e a consulta é refeita na próxima sync. Há um orçamento de consultas por sincronização para caber no limite da função serverless.

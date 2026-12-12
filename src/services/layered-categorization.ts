@@ -1,7 +1,7 @@
 import {
   CategorizationLayer, Category, CnpjCacheEntry, MemoryEntry, Rule, Transaction
 } from '../types/domain';
-import { categorize } from './categorization';
+import { categorize, isCardBillPayment } from './categorization';
 import { Counterparty, extractCounterparty } from './counterparty';
 import { categoryForCnae, CnpjLookup } from './cnae';
 
@@ -81,7 +81,7 @@ export class LayeredCategorizer {
       camada: 'fallback',
       contraparte
     });
-    if (transaction.tipo !== 'debito') return fallback();
+    if (transaction.tipo !== 'debito' || isCardBillPayment(transaction)) return fallback();
     await this.prepare();
 
     // Camada 1: memória por documento (inclui sugestão de CNAE ainda
