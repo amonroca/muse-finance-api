@@ -1,9 +1,25 @@
+import { isDeepStrictEqual } from 'node:util';
 import { mapTransaction, pluggyTransactionSchema } from '../mappers/transaction';
 import { FinanceRepository } from '../repositories/finance';
+import { Transaction } from '../types/domain';
 import { PluggyClient } from './pluggy';
 import { ExchangeRateService } from './exchange-rate';
 import { BrasilApiClient } from './cnae';
 import { LayeredCategorizer } from './layered-categorization';
+
+export interface SyncMetrics {
+  inseridas: number;
+  atualizadas: number;
+  ignoradas: number;
+  duplicadas: number;
+}
+
+function sameTransaction(left: Transaction, right: Transaction): boolean {
+  return (Object.keys(left) as (keyof Transaction)[]).every((key) =>
+    key === 'data_hora'
+      ? new Date(left.data_hora).getTime() === new Date(right.data_hora).getTime()
+      : isDeepStrictEqual(left[key], right[key]));
+}
 
 export class SyncService {
   constructor(
@@ -12,7 +28,7 @@ export class SyncService {
     private readonly exchangeRate = new ExchangeRateService(),
     private readonly layered = new LayeredCategorizer(repository, new BrasilApiClient())
   ) {}
-  async syncItem(itemId: string, dateFrom?: string): Promise<number> {
+  async syncItem(itemId: string, dateFrom?: string, metrics?: SyncMetrics): Promise<number> {
     await this.pluggy.assertItem(itemId);
     const [accounts, rules] = await Promise.all([this.pluggy.accounts(itemId), this.repository.rules()]);
     await this.layered.prepare();
@@ -23,6 +39,7 @@ export class SyncService {
         for (const raw of page) {
           const parsed = pluggyTransactionSchema.safeParse(raw);
           if (!parsed.success) {
+            if (metrics) metrics.ignoradas++;
             const transactionId = typeof raw === 'object' && raw !== null && 'id' in raw && typeof raw.id === 'string' ? raw.id : 'unknown';
             console.warn('Skipping invalid Pluggy transaction', { transactionId, reason: parsed.error.message });
             continue;
@@ -39,13 +56,36 @@ export class SyncService {
             mapped.categoria = layered.categoria;
             transactions.push(mapped);
           } catch (error) {
+            if (metrics) metrics.ignoradas++;
             console.warn('Skipping invalid Pluggy transaction', {
               transactionId: parsed.data.id,
               reason: error instanceof Error ? error.message : String(error)
             });
           }
         }
-        await this.repository.upsert(transactions);
+        if (metrics) {
+          const unique = new Map<string, Transaction>();
+          for (const transaction of transactions) {
+            if (unique.has(transaction.id)) metrics.duplicadas++;
+            unique.set(transaction.id, transaction);
+          }
+          const existing = new Map((await this.repository.transactionsByIds([...unique.keys()])).map((transaction) => [transaction.id, transaction]));
+          let inseridas = 0;
+          let atualizadas = 0;
+          let duplicadas = 0;
+          for (const transaction of unique.values()) {
+            const previous = existing.get(transaction.id);
+            if (!previous) inseridas++;
+            else if (sameTransaction(transaction, previous)) duplicadas++;
+            else atualizadas++;
+          }
+          await this.repository.upsert([...unique.values()]);
+          metrics.inseridas += inseridas;
+          metrics.atualizadas += atualizadas;
+          metrics.duplicadas += duplicadas;
+        } else {
+          await this.repository.upsert(transactions);
+        }
         total += transactions.length;
       }
     }

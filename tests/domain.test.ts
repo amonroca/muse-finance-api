@@ -49,6 +49,39 @@ describe('normalização', () => {
 });
 
 describe('sincronização', () => {
+  it('conta inserções, alterações, inválidas e duplicadas no sync manual', async () => {
+    const raw = (id: string, description: string) => ({
+      id, accountId: 'account', date: '2026-12-09T15:34:00Z', description, amount: 12.34, currencyCode: 'BRL', type: 'DEBIT'
+    });
+    const account = { id: 'account', type: 'BANK' as const };
+    const changed = raw('changed', 'Nova descrição');
+    const unchanged = raw('unchanged', 'Loja');
+    const pages = [[raw('new', 'Nova'), changed, unchanged, raw('bad', ''), raw('new', 'Nova')], [unchanged]];
+    const stored = new Map([
+      ['pluggy-tx-changed', mapTransaction(raw('changed', 'Antiga'), account, 'item', [])],
+      ['pluggy-tx-unchanged', { ...mapTransaction(unchanged, account, 'item', []), data_hora: '2026-12-09T15:34:00+00:00' }]
+    ]);
+    const upsert = vi.fn(async (transactions: Transaction[]) => {
+      for (const transaction of transactions) stored.set(transaction.id, transaction);
+    });
+    const repository = {
+      rules: vi.fn(async () => []), upsert,
+      transactionsByIds: vi.fn(async (ids: string[]) => ids.flatMap((id) => stored.has(id) ? [stored.get(id)!] : [])),
+      memoryEntries: vi.fn(async () => []), cnpjCacheEntries: vi.fn(async () => [])
+    } as unknown as FinanceRepository;
+    const pluggy = {
+      assertItem: vi.fn(async () => undefined), accounts: vi.fn(async () => [account]),
+      transactions: async function* () { for (const page of pages) yield page; }
+    } as unknown as PluggyClient;
+    const warning = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const metrics = { inseridas: 0, atualizadas: 0, ignoradas: 0, duplicadas: 0 };
+    await new SyncService(pluggy, repository).syncItem('item', undefined, metrics);
+    expect(metrics).toEqual({ inseridas: 1, atualizadas: 1, ignoradas: 1, duplicadas: 3 });
+    expect(upsert.mock.calls[0]?.[0]).toHaveLength(3);
+    expect(upsert.mock.calls[1]?.[0]).toHaveLength(1);
+    warning.mockRestore();
+  });
+
   it('ignora e registra transações inválidas sem interromper as válidas da página', async () => {
     const raw = (id: string, description: string, currencyCode = 'BRL') => ({
       id, accountId: 'account', date: '2026-12-09T15:34:00Z', description, amount: 12.34, currencyCode, type: 'DEBIT'

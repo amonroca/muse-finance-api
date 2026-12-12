@@ -288,7 +288,7 @@ describe('webhooks e endpoint /saude/itens', () => {
     const token = await issueToken(app, 'saude:ler');
     const response = await request(app).get('/saude/itens').set('Authorization', `Bearer ${token}`);
     expect(response.status).toBe(503);
-    expect(response.body.detalhe).toContain('005');
+    expect(response.body.erro).toEqual({ codigo: 'temporarily_unavailable', mensagem: expect.stringContaining('005') });
 
     const webhook = await request(app).post('/webhooks/pluggy')
       .set('X-Webhook-Secret', 'webhook-secret')

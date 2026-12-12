@@ -150,7 +150,7 @@ describe('endpoint /cron/reconcile', () => {
   afterEach(() => { delete process.env.CRON_SECRET; delete process.env.PLUGGY_ITEM_IDS; });
 
   it('sem CRON_SECRET configurado, fecha o endpoint (fail-closed)', async () => {
-    expect((await request(app).get('/cron/reconcile').set('Authorization', 'Bearer qualquer')).status).toBe(401);
+    expect((await request(app).get('/cron/reconcile').set('Authorization', 'Bearer qualquer')).status).toBe(503);
   });
 
   it('exige Bearer igual ao CRON_SECRET', async () => {

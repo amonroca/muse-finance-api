@@ -16,6 +16,15 @@ export class FinanceRepository {
       if (error) throw error;
     }
   }
+  async transactionsByIds(ids: string[]): Promise<Transaction[]> {
+    const result: Transaction[] = [];
+    for (let index = 0; index < ids.length; index += 100) {
+      const { data, error } = await supabase().from('transactions').select('*').in('id', ids.slice(index, index + 100));
+      if (error) throw error;
+      result.push(...data as Transaction[]);
+    }
+    return result;
+  }
   async list(query: PageQuery): Promise<Transaction[]> {
     const { data, error } = await supabase().rpc('list_muse_transactions', {
       p_since: query.since, p_cursor_time: query.cursorTime, p_cursor_id: query.cursorId, p_limit: query.limit

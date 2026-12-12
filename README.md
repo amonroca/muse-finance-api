@@ -74,7 +74,7 @@ Sem `scope` no pedido, o token nasce com todos; pedir um subconjunto limita o to
 
 ### Configuração
 
-1. No SQL Editor do Supabase, execute [sql/004_oauth_tokens.sql](sql/004_oauth_tokens.sql) uma única vez. Sem a tabela, emissão e validação OAuth2 falham fechadas (`503`/`401`), sem afetar o token fixo da transição.
+1. No SQL Editor do Supabase, execute [sql/004_oauth_tokens.sql](sql/004_oauth_tokens.sql) uma única vez. Sem a tabela, emissão e validação OAuth2 falham fechadas (`503`), sem afetar o token fixo da transição.
 2. Gere o `client_secret` e o hash dele:
 
 ```sh
@@ -106,7 +106,7 @@ curl -X POST "https://SEU-DOMINIO/oauth/token" \
   -d scope=transacoes:ler
 ```
 
-Erros do endpoint de token seguem o formato OAuth2 (`error`/`error_description`): `invalid_client`, `invalid_scope`, `unsupported_grant_type`, `invalid_request`. Tentativas com credencial errada são limitadas por IP (10 falhas em 5 minutos → `429` com `Retry-After`; o contador é em memória por instância serverless, proteção contra força bruta casual). Tokens expirados são apagados oportunisticamente a cada nova emissão. Para revogar tudo na hora: `update public.oauth_access_tokens set revoked_at = now() where revoked_at is null and expires_at > now();`.
+Todas as rotas retornam erros como `{"erro":{"codigo":"invalid_request","mensagem":"..."}}`. O endpoint de token mantém os códigos `invalid_client`, `invalid_scope`, `unsupported_grant_type` e `invalid_request` nesse formato (em vez do envelope OAuth2 `error`/`error_description`). Tentativas com credencial errada são limitadas por IP (10 falhas em 5 minutos → `429` com `Retry-After`; o contador é em memória por instância serverless, proteção contra força bruta casual). Tokens expirados são apagados oportunisticamente a cada nova emissão. Para revogar tudo na hora: `update public.oauth_access_tokens set revoked_at = now() where revoked_at is null and expires_at > now();`.
 
 Trocar o `client_secret` é manual: gere outro, atualize `OAUTH_CLIENT_SECRET_HASH` na Vercel, faça redeploy e atualize o cliente. Tokens já emitidos continuam válidos até expirar (no máximo 30 minutos), salvo revogação no banco.
 
@@ -131,6 +131,8 @@ Sincronização sob demanda:
 ```sh
 curl -X POST "https://SEU-DOMINIO/sync/item/ITEM_UUID" -H "Authorization: Bearer SEU_TOKEN"
 ```
+
+A resposta do sync manual contém `item_id`, `transacoes_processadas` (inseridas + atualizadas), `transacoes_inseridas`, `transacoes_atualizadas`, `transacoes_ignoradas` (inválidas ou não mapeáveis) e `transacoes_duplicadas` (IDs repetidos na página ou registros sem alterações). A comparação inclui o payload original e a categoria, e os upserts continuam ocorrendo para registros inalterados. As contagens comparam com o estado lido antes de cada gravação; gravações concorrentes podem alterar o resultado dessa comparação.
 
 ## Reconciliação agendada
 
@@ -302,7 +304,7 @@ Invoke-RestMethod `
 
 Não envie `desde` nas chamadas seguintes quando iniciar a primeira chamada com `desde`: o cursor já conserva essa data. Se preferir repetir `desde`, envie o mesmo valor exato usado na primeira chamada. Não envie um novo `desde` diferente durante a mesma sequência.
 
-`desde` deve ser ISO 8601 com fuso e é **inclusivo** (`>=`): retorna também os registros exatamente na fronteira, portanto o cliente deve deduplicar por `id`. `limite` é inteiro de 1 a 500, padrão 100. Sem `desde` e sem `cursor`, a API devolve os `limite` registros mais recentes em ordem crescente, mas não cria cursor. Para iniciar o histórico a partir de 27/11/2026, use a primeira chamada acima. A resposta contém `transacoes` e `cursor`; continue até `cursor` ser `null`. O cursor preserva a precisão do PostgreSQL e o desempate por ID.
+`desde` deve ser ISO 8601 com fuso e é **inclusivo** (`>=`): retorna também os registros exatamente na fronteira, portanto o cliente deve deduplicar por `id`. `limite` é inteiro de 1 a 500, padrão 100. Parâmetros desconhecidos são ignorados. Sem `desde` e sem `cursor`, a API devolve os `limite` registros mais recentes em ordem crescente, mas não cria cursor. Para iniciar o histórico a partir de 27/11/2026, use a primeira chamada acima. A resposta contém `transacoes` e `cursor`; continue até `cursor` ser `null`. O cursor preserva a precisão do PostgreSQL e o desempate por ID.
 
 O cursor não cria um snapshot: inserções retroativas, alterações de transações antigas e exclusões não são um feed de mudanças. Um polling baseado apenas na última `data_hora` não consegue detectar esses casos. Para evitar perdas, o Muse deve consultar periodicamente uma janela de sobreposição suficiente e fazer upsert por ID; para garantias completas é necessário implementar um feed baseado em alterações e tombstones. O valor de `data_hora` exposto tem precisão de milissegundos; o cursor conserva a precisão original.
 

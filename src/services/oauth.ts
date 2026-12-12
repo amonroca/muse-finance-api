@@ -168,7 +168,7 @@ export class OAuthService {
    * Valida um access_token. Retorna os escopos concedidos, ou null se o
    * token não existe, expirou ou foi revogado. Erros de persistência
    * (ex.: tabela da migração 004 ausente) propagam para o chamador, que
-   * deve falhar fechado (401) sem afetar o token fixo da transição.
+   * deve falhar fechado (503) sem afetar o token fixo da transição.
    */
   async validateToken(accessToken: string): Promise<OAuthScope[] | null> {
     const record = await this.store.findOAuthToken(hashToken(accessToken));
