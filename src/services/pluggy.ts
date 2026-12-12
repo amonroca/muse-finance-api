@@ -13,6 +13,10 @@ const itemStatusSchema = z.object({
 }).passthrough();
 
 export type PluggyItemStatus = z.infer<typeof itemStatusSchema>;
+export interface ContaIgnorada {
+  conta_id: string | null;
+  motivo: 'subtipo_ausente' | 'tipo_ou_subtipo_nao_suportado';
+}
 
 /** Erro de uma chamada à Pluggy, com o status HTTP e o código de erro da Pluggy quando houver. */
 export class PluggyError extends Error {
@@ -78,13 +82,24 @@ export class PluggyClient {
     if (item.id !== itemId) throw new Error('Pluggy item mismatch');
     if (process.env.PLUGGY_CONNECTOR_ID && String(item.connector.id) !== process.env.PLUGGY_CONNECTOR_ID) throw new Error('Item belongs to another connector');
   }
-  async accounts(itemId: string): Promise<Account[]> {
+  async accounts(itemId: string, aoIgnorar?: (conta: ContaIgnorada) => void): Promise<Account[]> {
     const accounts: Account[] = [];
     let page = 1;
     let totalPages: number;
     do {
       const result = pageSchema.parse(await this.get(`/accounts?${new URLSearchParams({ itemId, page: String(page), pageSize: '500' })}`));
-      accounts.push(...result.results.filter((account) => (account.type === 'BANK' && account.subtype === 'CHECKING_ACCOUNT') || (account.type === 'CREDIT' && account.subtype === 'CREDIT_CARD')));
+      for (const account of result.results) {
+        if ((account.type === 'BANK' && account.subtype === 'CHECKING_ACCOUNT') || (account.type === 'CREDIT' && account.subtype === 'CREDIT_CARD')) {
+          accounts.push(account);
+        } else {
+          const conta: ContaIgnorada = {
+            conta_id: /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(account.id) ? account.id : null,
+            motivo: account.subtype == null ? 'subtipo_ausente' : 'tipo_ou_subtipo_nao_suportado'
+          };
+          console.warn({ evento: 'conta_ignorada', ...conta });
+          aoIgnorar?.(conta);
+        }
+      }
       totalPages = result.totalPages;
       page++;
     } while (page <= totalPages);

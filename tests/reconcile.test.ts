@@ -28,7 +28,8 @@ describe('ReconcileService', () => {
     const sync = fakeSync(async () => 7);
     const [result] = await new ReconcileService(pluggy, sync, instant).reconcile([ITEM]);
     expect(result).toMatchObject({ item_id: ITEM, outcome: 'updated', status: 'UPDATED', transacoes_processadas: 7, error: null });
-    expect(sync.syncItem).toHaveBeenCalledWith(ITEM);
+    expect(result?.contas_ignoradas).toEqual({ quantidade: 0, contas: [] });
+    expect(sync.syncItem).toHaveBeenCalledWith(ITEM, undefined, undefined, []);
   });
 
   it('409 (intervalo mínimo) não é falha: sincroniza o que já foi coletado', async () => {
@@ -50,7 +51,7 @@ describe('ReconcileService', () => {
     });
     const sync = fakeSync(async () => 0);
     const [result] = await new ReconcileService(pluggy, sync, instant).reconcile([ITEM]);
-    expect(result).toMatchObject({ outcome: 'needs_attention', status: 'WAITING_USER_INPUT', transacoes_processadas: null });
+    expect(result).toMatchObject({ outcome: 'needs_attention', status: 'WAITING_USER_INPUT', transacoes_processadas: null, contas_ignoradas: null });
     expect(sync.syncItem).not.toHaveBeenCalled();
   });
 
@@ -75,7 +76,18 @@ describe('ReconcileService', () => {
     const sync = fakeSync(async () => 5);
     const [result] = await new ReconcileService(pluggy, sync, instant).reconcile([ITEM]);
     expect(result).toMatchObject({ outcome: 'managed_externally', status: 'UPDATED', transacoes_processadas: 5, error: null });
-    expect(sync.syncItem).toHaveBeenCalledWith(ITEM);
+    expect(sync.syncItem).toHaveBeenCalledWith(ITEM, undefined, undefined, []);
+  });
+
+  it('inclui contas ignoradas no resultado por item', async () => {
+    const pluggy = fakePluggy({ requestItemUpdate: vi.fn(async () => item('UPDATED')) });
+    const conta = { conta_id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', motivo: 'tipo_ou_subtipo_nao_suportado' as const };
+    const sync = { syncItem: vi.fn(async (_id, _data, _metricas, contas) => {
+      contas.push(conta);
+      return 0;
+    }) } as unknown as SyncService;
+    const [result] = await new ReconcileService(pluggy, sync, instant).reconcile([ITEM]);
+    expect(result?.contas_ignoradas).toEqual({ quantidade: 1, contas: [conta] });
   });
 
   it('item Meu Pluggy reconhecido pela mensagem, sem código na resposta', async () => {

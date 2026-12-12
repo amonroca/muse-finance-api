@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { categorize } from '../services/categorization';
 import { Rule, Transaction } from '../types/domain';
 
-export const accountSchema = z.object({ id: z.string().min(1), type: z.enum(['BANK', 'CREDIT']), subtype: z.string().optional(), currencyCode: z.string().optional() }).passthrough();
+export const accountSchema = z.object({ id: z.string().min(1), type: z.string(), subtype: z.string().nullish(), currencyCode: z.string().optional() }).passthrough();
 export const pluggyTransactionSchema = z.object({
   id: z.string().min(1), accountId: z.string().min(1), date: z.string().datetime({ offset: true }),
   description: z.string().min(1), amount: z.union([z.number(), z.string()]), currencyCode: z.string(),
