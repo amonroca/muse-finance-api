@@ -197,13 +197,15 @@ Ressalvas do cron do Supabase: os horários do `pg_cron` são sempre UTC; no pla
 
 O `vercel.json` também agenda a reconciliação uma vez por dia (`0 9 * * *` UTC, ou seja, entre 06:00 e 06:59 em São Paulo), como rede de segurança caso o job do Supabase pare. No plano Hobby da Vercel, cron jobs rodam no máximo uma vez por dia, em qualquer minuto dentro da hora agendada; uma expressão mais frequente faz o deploy falhar. Chamadas sobrepostas dos dois agendadores são inofensivas: a Pluggy responde `409` e o resultado é `skipped_too_soon`.
 
-A resposta traz o resultado por item (`outcome`): `updated`, `skipped_too_soon`, `pending`, `needs_attention` (MFA ou credenciais — só o usuário resolve, no portal Meu Pluggy) ou `error`. Uma falha em um item não impede os demais, e cada execução é registrada em `webhook_events` com `event_type = 'cron/reconcile'`.
+A resposta traz o resultado por item (`outcome`): `updated`, `skipped_too_soon`, `managed_externally`, `pending`, `needs_attention` (MFA ou credenciais — só o usuário resolve, no portal Meu Pluggy) ou `error`. Uma falha em um item não impede os demais, e cada execução é registrada em `webhook_events` com `event_type = 'cron/reconcile'`.
+
+**Itens Meu Pluggy** (issue #31): conexões criadas dentro do Meu Pluggy não aceitam update via API — o `PATCH /items/{id}` responde `400 MEU_PLUGGY_ITEM_UPDATE_NOT_ALLOWED`. O Meu Pluggy atualiza as conexões originais automaticamente a cada 24 horas (ou manualmente no portal) e o item na API apenas reflete. Para esses itens, a reconciliação não força update nem gera alerta: o resultado é `managed_externally` e ela apenas sincroniza as transações que já estiverem disponíveis — é essa coleta horária que traz o que o portal atualizou. Se o item refletir um erro de login/MFA de verdade, o resultado continua sendo `needs_attention`.
 
 ## Saúde dos itens da Pluggy
 
 O estado de cada item é persistido em `pluggy_item_health` (migração `sql/005_item_health.sql`) e alimentado por todas as fontes: reconciliação horária, webhooks da Pluggy (`item/error` inclusive; eventos desconhecidos ficam registrados em `webhook_events` como ignorados, sem tocar o estado) e sync manual. Sem a tabela, tudo continua funcionando como antes — o registro degrada com warning — e só `GET /saude/itens` responde `503` explicando a migração pendente.
 
-A transição para `needs_attention` ou `error` gera um registro distinto em `webhook_events` (`event_type = 'item/health-alert'`) e um log de erro estruturado, **uma única vez por transição**: permanecer no estado só incrementa `falhas_consecutivas`, sem repetir o alerta a cada hora. A volta para `ok` registra `item/health-recovered` e zera o contador.
+A transição para `needs_attention` ou `error` gera um registro distinto em `webhook_events` (`event_type = 'item/health-alert'`) e um log de erro estruturado, **uma única vez por transição**: permanecer no estado só incrementa `falhas_consecutivas`, sem repetir o alerta a cada hora. A volta para `ok` (ou `managed_externally`, no caso dos itens Meu Pluggy) registra `item/health-recovered` e zera o contador.
 
 Consulta (escopo `saude:ler`):
 
@@ -220,12 +222,13 @@ curl -s https://SUA-API.vercel.app/saude/itens \
 | Status | Significado | O que fazer |
 | --- | --- | --- |
 | `ok` | Última verificação sincronizou | Nada |
+| `managed_externally` | Item Meu Pluggy: o portal atualiza a cada 24h e a reconciliação só coleta o disponível | Nada |
 | `updating` | Coleta em andamento na Pluggy | Aguardar a próxima reconciliação |
 | `needs_attention` | A conexão com o banco pede confirmação/MFA ou as credenciais falharam | Reautenticar o item no portal Meu Pluggy; depois a reconciliação volta a coletar sozinha |
 | `error` | Falha na coleta/sincronização | Verificar o item no portal e os logs; se persistir, reconectar |
 | `desconhecido` | Sem verificação registrada | Aguardar a próxima reconciliação |
 
-Ativação: execute [sql/005_item_health.sql](sql/005_item_health.sql) uma única vez no SQL Editor do Supabase. Além da tabela de saúde, ele atualiza o check de escopos de `oauth_access_tokens` para incluir `saude:ler` (sem isso, emitir token com o escopo novo falha). Nenhuma variável de ambiente nova.
+Ativação: execute [sql/005_item_health.sql](sql/005_item_health.sql) uma única vez no SQL Editor do Supabase. Além da tabela de saúde, ele atualiza o check de escopos de `oauth_access_tokens` para incluir `saude:ler` (sem isso, emitir token com o escopo novo falha). Depois, execute [sql/006_item_health_managed_externally.sql](sql/006_item_health_managed_externally.sql) para o status `managed_externally` dos itens Meu Pluggy poder ser gravado — sem ele, a reconciliação e a coleta funcionam normalmente, mas o registro de saúde desses itens degrada com warning até a migração rodar. Nenhuma variável de ambiente nova.
 
 ## Categorização
 

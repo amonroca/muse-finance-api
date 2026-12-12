@@ -11,7 +11,7 @@ import {
   ItemHealthStore
 } from '../src/services/item-health';
 import { OAuthService, OAuthTokenRecord, OAuthTokenStore } from '../src/services/oauth';
-import { PluggyClient, PluggyItemStatus } from '../src/services/pluggy';
+import { PluggyClient, PluggyError, PluggyItemStatus } from '../src/services/pluggy';
 import { ReconcileService } from '../src/services/reconcile';
 import { SyncService } from '../src/services/sync';
 
@@ -130,6 +130,31 @@ describe('ItemHealthService', () => {
       .toEqual(['item/health-alert', 'item/health-recovered']);
   });
 
+  it('managed_externally é estado normal: sem alerta, zera falhas e recupera de needs_attention', async () => {
+    const store = new MemoryHealthStore();
+    const health = new ItemHealthService(store);
+    // Alarme falso da issue #31: item Meu Pluggy preso em needs_attention.
+    await health.record({ itemId: ITEM, status: 'needs_attention', detalhe: 'MeuPluggy item cant be updated', fonte: 'reconcile' });
+    expect(store.alerts()).toBe(1);
+
+    await health.record({ itemId: ITEM, status: 'managed_externally', detalhe: 'Item gerenciado pelo Meu Pluggy', pluggyStatus: 'UPDATED', sincronizou: true, fonte: 'reconcile' });
+    await health.record({ itemId: ITEM, status: 'managed_externally', sincronizou: true, fonte: 'reconcile' });
+
+    const record = store.records.get(ITEM)!;
+    expect(record.status).toBe('managed_externally');
+    expect(record.falhas_consecutivas).toBe(0);
+    expect(record.ultima_sincronizacao_ok).not.toBeNull();
+    expect(store.alerts()).toBe(1); // nenhum alerta novo
+    expect(store.events.map((event) => event.eventType))
+      .toEqual(['item/health-alert', 'item/health-recovered']);
+
+    const view = await health.health();
+    expect(view.ok).toBe(true);
+    expect(view.itens[0]).toMatchObject({ status: 'managed_externally' });
+    expect(view.itens[0]?.acao_recomendada).toContain('Nenhuma ação necessária');
+    expect(view.itens[0]?.acao_recomendada).toContain('24h');
+  });
+
   it('sem a tabela (migração 005 pendente), registrar nunca lança', async () => {
     const store = new MemoryHealthStore();
     store.fail = true;
@@ -169,6 +194,32 @@ describe('reconciliação alimentando a saúde', () => {
 
     expect(store.records.get(ITEM)).toMatchObject({ status: 'needs_attention', falhas_consecutivas: 2 });
     expect(store.alerts()).toBe(1);
+  });
+
+  it('item Meu Pluggy na reconciliação vira managed_externally, coleta e não alerta', async () => {
+    const store = new MemoryHealthStore();
+    const health = new ItemHealthService(store);
+    const pluggy = {
+      requestItemUpdate: vi.fn(async () => {
+        throw new PluggyError(400, null, 'Pluggy request failed (400): MeuPluggy item cant be updated');
+      }),
+      itemStatus: vi.fn(async (): Promise<PluggyItemStatus> => ({ id: ITEM, status: 'UPDATED', executionStatus: 'SUCCESS' }))
+    } as unknown as PluggyClient;
+    const sync = { syncItem: vi.fn(async () => 3) } as unknown as SyncService;
+    const service = new ReconcileService(pluggy, sync, { health, sleep: async () => undefined, pollIntervalMs: 1 });
+
+    const [result] = await service.reconcile([ITEM]);
+    await service.reconcile([ITEM]);
+
+    expect(result).toMatchObject({ outcome: 'managed_externally', transacoes_processadas: 3, error: null });
+    expect(sync.syncItem).toHaveBeenCalledTimes(2);
+    const record = store.records.get(ITEM)!;
+    expect(record.status).toBe('managed_externally');
+    expect(record.falhas_consecutivas).toBe(0);
+    expect(record.ultima_sincronizacao_ok).not.toBeNull();
+    expect(record.detalhe).toContain('Meu Pluggy');
+    expect(store.alerts()).toBe(0);
+    expect((await health.health()).ok).toBe(true);
   });
 });
 

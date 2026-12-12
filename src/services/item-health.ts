@@ -20,7 +20,13 @@
  * só o endpoint de leitura responde 503 explicando a migração pendente.
  */
 
-export type ItemHealthStatus = 'ok' | 'needs_attention' | 'error' | 'updating' | 'desconhecido';
+export type ItemHealthStatus =
+  | 'ok'
+  | 'managed_externally' // item Meu Pluggy: update é do portal (24h), estado normal (issue #31)
+  | 'needs_attention'
+  | 'error'
+  | 'updating'
+  | 'desconhecido';
 
 export interface ItemHealthRecord {
   item_id: string;
@@ -64,6 +70,8 @@ export function recommendedAction(status: ItemHealthStatus): string {
   switch (status) {
     case 'ok':
       return 'Nenhuma ação necessária.';
+    case 'managed_externally':
+      return 'Nenhuma ação necessária: item gerenciado pelo Meu Pluggy, atualizado automaticamente a cada 24h pelo portal (ou manualmente lá); a reconciliação apenas coleta as transações já disponíveis.';
     case 'updating':
       return 'Coleta em andamento na Pluggy; aguardar a próxima reconciliação.';
     case 'needs_attention':
@@ -109,14 +117,17 @@ export class ItemHealthService {
         estado_desde: sameState && previous ? previous.estado_desde : nowIso,
         falhas_consecutivas: FAILURE.has(observation.status)
           ? (previous?.falhas_consecutivas ?? 0) + 1
-          : observation.status === 'ok'
+          : observation.status === 'ok' || observation.status === 'managed_externally'
             ? 0
             : previous?.falhas_consecutivas ?? 0
       };
       await this.store.upsertItemHealth(record);
 
       const enteredFailure = FAILURE.has(observation.status) && !sameState;
-      const recovered = observation.status === 'ok'
+      // Sair de uma falha para ok ou managed_externally é recuperação:
+      // o item Meu Pluggy que estava em needs_attention por alarme falso
+      // (issue #31) volta ao normal sem ação do usuário.
+      const recovered = (observation.status === 'ok' || observation.status === 'managed_externally')
         && previous !== null
         && FAILURE.has(previous.status);
       if (enteredFailure) {
@@ -129,14 +140,14 @@ export class ItemHealthService {
         );
         await this.logTransition('item/health-alert', record, previous?.status ?? null, observation.fonte);
       } else if (recovered) {
-        console.info(`Saúde do item ${observation.itemId}: recuperado (${previous.status} -> ok) [fonte: ${observation.fonte}]`);
+        console.info(`Saúde do item ${observation.itemId}: recuperado (${previous.status} -> ${observation.status}) [fonte: ${observation.fonte}]`);
         await this.logTransition('item/health-recovered', record, previous.status, observation.fonte);
       }
     } catch (error) {
       if (!this.warnedMissingTable) {
         this.warnedMissingTable = true;
         console.warn(
-          'Saúde dos itens indisponível (migração 005 aplicada?); seguindo sem registrar estado:',
+          'Saúde dos itens indisponível (migrações 005/006 aplicadas?); seguindo sem registrar estado:',
           error instanceof Error ? error.message : 'erro desconhecido'
         );
       }

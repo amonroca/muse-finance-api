@@ -45,8 +45,12 @@ export class PluggyClient {
     });
     if (response.status === 401 && retry) { this.apiKey = undefined; return this.request(path, init, false); }
     if (!response.ok) {
-      const payload = await response.json().catch(() => null) as { code?: unknown; message?: unknown } | null;
-      const code = typeof payload?.code === 'string' ? payload.code : null;
+      const payload = await response.json().catch(() => null) as { code?: unknown; codeDescription?: unknown; message?: unknown } | null;
+      // A Pluggy expõe o código do erro ora em `code`, ora em
+      // `codeDescription` (ex.: MEU_PLUGGY_ITEM_UPDATE_NOT_ALLOWED).
+      const code = typeof payload?.code === 'string' ? payload.code
+        : typeof payload?.codeDescription === 'string' ? payload.codeDescription
+        : null;
       const detail = typeof payload?.message === 'string' ? `: ${payload.message}` : '';
       throw new PluggyError(response.status, code, `Pluggy request failed (${response.status}${code ? ` ${code}` : ''})${detail}`);
     }
