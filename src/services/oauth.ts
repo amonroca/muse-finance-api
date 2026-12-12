@@ -28,7 +28,13 @@ export const oauthScopes = [
   'sync:executar',
   'revisao:ler',
   'revisao:confirmar',
-  'saude:ler'
+  'saude:ler',
+  // Correção pontual de categoria (issue #17, fase 2a). Atenção à
+  // ordem de ativação: sem scope no pedido o token nasce com TODOS os
+  // escopos, então código com escopo novo antes da migração sql/012
+  // (check de escopos no banco) quebra a emissão com 503. A migração
+  // roda antes do deploy.
+  'categorias:corrigir'
 ] as const;
 export type OAuthScope = typeof oauthScopes[number];
 

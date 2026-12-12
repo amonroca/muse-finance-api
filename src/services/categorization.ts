@@ -29,12 +29,31 @@ const builtInCategories: Array<{ patterns: string[]; category: Category }> = [
   { patterns: ['PLAYSTATION', 'FORTNITE', 'MICROSOFT', 'NINTENDO'], category: 'Jogos' }
 ];
 
-export function isCardBillPayment(transaction: Pick<Transaction, 'descricao' | 'tipo'>): boolean {
+/**
+ * Pagamento de fatura de cartão, nos dois caminhos que a categorização
+ * já tratava como `Excluir` (issue #17, fase 2a — decisão explícita de
+ * incluir o segundo):
+ * 1. débito em conta com descrição iniciada por pagamento/pgto/pagto
+ *    contendo fatura e cartão;
+ * 2. origem cartão de crédito com pagamento de boleto registrado —
+ *    é a fatura sendo paga vista do lado do cartão.
+ * Fatura fica acima até da correção manual pontual: o endpoint de
+ * correção recusa com 409 e o upsert do sync (sql/012) grava `Excluir`
+ * limpando o marcador, para nunca contar a fatura duas vezes. A regra
+ * é duplicada em SQL (`muse_eh_pagamento_fatura`, sql/012) — mudou
+ * aqui, mude lá.
+ */
+export function isCardBillPayment(
+  transaction: Pick<Transaction, 'descricao' | 'tipo'> & Partial<Pick<Transaction, 'origem'>>
+): boolean {
   const description = normalize(transaction.descricao);
-  return transaction.tipo === 'debito'
+  if (transaction.tipo === 'debito'
     && /^(?:pagamento|pgto|pagto)\b/.test(description)
     && /\bfatura\b/.test(description)
-    && /\bcartao\b/.test(description);
+    && /\bcartao\b/.test(description)) return true;
+  return transaction.origem === 'cartao_credito'
+    && ['PAGAMENTO DE BOLETO', 'PGTO.BOLETO REGISTRADO']
+      .some((pattern) => description.includes(normalize(pattern)));
 }
 
 export function categorize(
@@ -45,12 +64,6 @@ export function categorize(
   const description = normalize(transaction.descricao);
 
   if (isCardBillPayment(transaction)) return 'Excluir';
-
-  if (
-    transaction.origem === 'cartao_credito'
-    &&
-    ['PAGAMENTO DE BOLETO', 'PGTO.BOLETO REGISTRADO'].some((pattern) => description.includes(normalize(pattern)))
-  ) return 'Excluir';
 
   for (const entry of builtInCategories) {
     if (entry.patterns.some((pattern) => description.includes(normalize(pattern)))) return entry.category;

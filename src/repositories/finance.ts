@@ -1,5 +1,9 @@
 import { supabase } from '../db/supabase';
-import { Category, CnpjCacheEntry, DeletedTransaction, MemoryEntry, PaymentMethod, Rule, Transaction } from '../types/domain';
+import {
+  CategoriaManualEstado, CategoriaManualFonte, Category, CnpjCacheEntry,
+  CorrecaoManual, DeletedTransaction, MemoryEntry, PaymentMethod, Rule, Transaction
+} from '../types/domain';
+import type { TransacaoCorrecaoManual } from '../services/categoria-manual';
 import type {
   FormaEstabelecimentoCursor, FormaEstabelecimentoRow
 } from '../services/reclassify-forma-estabelecimento';
@@ -96,6 +100,8 @@ export class FinanceRepository {
     // nunca são escritos por aqui, mesmo se a linha lida os trouxer.
     const payload = batch.map(({
       categoria_manual: _manual, categoria_manual_em: _manualEm,
+      categoria_manual_desfeita_em: _desfeitaEm,
+      categoria_manual_fonte: _manualFonte,
       excluida_em: _excluida, restaurada_em: _restaurada,
       exclusao_fonte: _fonte, ...camposSync
     }) => camposSync);
@@ -179,6 +185,84 @@ export class FinanceRepository {
     });
     if (error) throw error;
     return data as DeletedTransaction[];
+  }
+
+  // Correção pontual de categoria (issue #17, fase 2a, sql/012).
+  /**
+   * Linha mínima para decidir a correção. Sem as migrações 011/012 as
+   * colunas não existem e o erro (42703/PGRST204) sobe para o serviço
+   * traduzir em 503 — escrita nunca acontece sem marcador.
+   */
+  async transacaoParaCorrecaoManual(id: string): Promise<TransacaoCorrecaoManual | null> {
+    const { data, error } = await supabase().from('transactions')
+      .select(
+        'id, descricao, origem, tipo, categoria, categoria_manual, '
+        + 'categoria_manual_em, categoria_manual_desfeita_em, '
+        + 'categoria_manual_fonte, excluida_em'
+      )
+      .eq('id', id)
+      .maybeSingle();
+    if (error) throw error;
+    return data as TransacaoCorrecaoManual | null;
+  }
+  /**
+   * Grava a correção em update único: categoria, marcador, timestamp
+   * e fonte juntos, ou nada. `categoria_manual_desfeita_em` é mantido
+   * (evento anterior; o feed ordena pelo maior dos dois instantes).
+   */
+  async gravarCorrecaoManual(
+    id: string,
+    valores: {
+      categoria: Category;
+      categoria_manual_em: string;
+      categoria_manual_fonte: CategoriaManualFonte;
+    }
+  ): Promise<CategoriaManualEstado> {
+    const { data, error } = await supabase().from('transactions')
+      .update({
+        categoria: valores.categoria,
+        categoria_manual: true,
+        categoria_manual_em: valores.categoria_manual_em,
+        categoria_manual_fonte: valores.categoria_manual_fonte
+      })
+      .eq('id', id)
+      .select('id, categoria, categoria_manual, categoria_manual_em')
+      .single();
+    if (error) throw error;
+    return data as CategoriaManualEstado;
+  }
+  /**
+   * Desfaz a proteção mantendo a categoria atual até o próximo
+   * sync/reclassify recategorizar. Grava o instante do desfazer para
+   * o feed enxergar o evento.
+   */
+  async gravarDesfazerCategoriaManual(
+    id: string,
+    valores: {
+      categoria_manual_desfeita_em: string;
+      categoria_manual_fonte: CategoriaManualFonte;
+    }
+  ): Promise<CategoriaManualEstado> {
+    const { data, error } = await supabase().from('transactions')
+      .update({
+        categoria_manual: false,
+        categoria_manual_em: null,
+        categoria_manual_desfeita_em: valores.categoria_manual_desfeita_em,
+        categoria_manual_fonte: valores.categoria_manual_fonte
+      })
+      .eq('id', id)
+      .select('id, categoria, categoria_manual, categoria_manual_em')
+      .single();
+    if (error) throw error;
+    return data as CategoriaManualEstado;
+  }
+  /** Feed de correções manuais e desfazeres desde o watermark. */
+  async listManualCorrections(desde: string | null, limite: number): Promise<CorrecaoManual[]> {
+    const { data, error } = await supabase().rpc('list_muse_correcoes_manuais', {
+      p_desde: desde, p_limit: limite
+    });
+    if (error) throw error;
+    return data as CorrecaoManual[];
   }
   async log(eventType: string, itemId: string | null, payload: unknown): Promise<number> {
     const { data, error } = await supabase().from('webhook_events').insert({ event_type: eventType, item_id: itemId, payload, status: 'processing' }).select('id').single();
