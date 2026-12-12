@@ -95,6 +95,16 @@ curl -X POST "https://SEU-DOMINIO/oauth/token" \
 curl "https://SEU-DOMINIO/transacoes?limite=100" -H "Authorization: Bearer mfa_..."
 ```
 
+Forma alternativa para o cofre seguro do Muse — que guarda um único segredo por conexão e o injeta num cabeçalho definido, sem montar o corpo form/Basic do OAuth2 padrão: o `client_secret` vai no cabeçalho `X-Client-Secret`, com `client_id`, `grant_type` e `scope` no corpo (form ou JSON). O `client_id` continua explícito e obrigatório. Se o cabeçalho estiver presente, ele tem precedência e qualquer `client_secret` no corpo ou no Basic é ignorado (as fontes nunca são combinadas). Secret errado por essa forma retorna `401 invalid_client` e conta no mesmo rate limiting das outras formas.
+
+```sh
+curl -X POST "https://SEU-DOMINIO/oauth/token" \
+  -H "X-Client-Secret: SEU_SECRET" \
+  -d grant_type=client_credentials \
+  -d client_id=muse \
+  -d scope=transacoes:ler
+```
+
 Erros do endpoint de token seguem o formato OAuth2 (`error`/`error_description`): `invalid_client`, `invalid_scope`, `unsupported_grant_type`, `invalid_request`. Tentativas com credencial errada são limitadas por IP (10 falhas em 5 minutos → `429` com `Retry-After`; o contador é em memória por instância serverless, proteção contra força bruta casual). Tokens expirados são apagados oportunisticamente a cada nova emissão. Para revogar tudo na hora: `update public.oauth_access_tokens set revoked_at = now() where revoked_at is null and expires_at > now();`.
 
 Trocar o `client_secret` é manual: gere outro, atualize `OAUTH_CLIENT_SECRET_HASH` na Vercel, faça redeploy e atualize o cliente. Tokens já emitidos continuam válidos até expirar (no máximo 30 minutos), salvo revogação no banco.

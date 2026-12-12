@@ -5,7 +5,11 @@ import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
  * (MUSE_API_TOKEN) por tokens de acesso opacos de curta duração.
  *
  * - O cliente (Muse) troca client_id + client_secret por um access_token
- *   válido por 30 minutos em POST /oauth/token.
+ *   válido por 30 minutos em POST /oauth/token. O secret pode vir no
+ *   corpo (form/JSON), em Authorization: Basic ou no cabeçalho
+ *   X-Client-Secret (forma do cofre seguro do Muse, que injeta um único
+ *   segredo num cabeçalho); se o cabeçalho estiver presente, ele tem
+ *   precedência e qualquer secret no corpo/Basic é ignorado.
  * - Só o hash SHA-256 do token é guardado no Supabase (sql/004); o valor
  *   cru existe apenas na resposta da emissão e no cliente.
  * - As credenciais do cliente vivem em variáveis de ambiente:
@@ -82,6 +86,13 @@ export interface TokenRequest {
   scope?: string;
   /** true quando as credenciais vieram no cabeçalho Authorization: Basic. */
   basicAuth?: boolean;
+  /**
+   * true quando o client_secret veio no cabeçalho X-Client-Secret. Essa
+   * forma existe para o cofre seguro do Muse, que guarda um único segredo
+   * por conexão e o injeta num cabeçalho definido, sem montar o corpo
+   * form/Basic do OAuth2 padrão. O client_id continua explícito no corpo.
+   */
+  headerAuth?: boolean;
 }
 
 export interface IssuedToken {
@@ -113,8 +124,9 @@ export class OAuthService {
     const idOk = timingSafeEqual(sha256(request.clientId), sha256(config.clientId));
     const secretOk = timingSafeEqual(sha256(request.clientSecret), config.secretHash);
     if (!idOk || !secretOk) {
-      // RFC 6749 §5.2: 401 quando o cliente tentou autenticar via Basic.
-      throw new OAuthError(request.basicAuth ? 401 : 400, 'invalid_client', 'Credenciais do cliente inválidas');
+      // RFC 6749 §5.2: 401 quando o cliente tentou autenticar por
+      // cabeçalho (Authorization: Basic ou X-Client-Secret).
+      throw new OAuthError(request.basicAuth || request.headerAuth ? 401 : 400, 'invalid_client', 'Credenciais do cliente inválidas');
     }
     const scopes = this.parseScopes(request.scope);
     const accessToken = `mfa_${randomBytes(32).toString('base64url')}`;
