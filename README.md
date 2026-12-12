@@ -74,8 +74,9 @@ Escopos:
 | `revisao:confirmar` | `POST /revisao/categorias/confirmar` |
 | `saude:ler` | `GET /saude/itens` |
 | `categorias:corrigir` | `POST /transacoes/:id/categoria`, `POST /transacoes/:id/categoria/desfazer` |
+| `contas:ler` | `GET /contas/saldos` |
 
-Sem `scope` no pedido, o token nasce com todos; pedir um subconjunto limita o token, e escopo desconhecido retorna `400 invalid_scope`. **Ordem de ativação do escopo novo:** como token sem `scope` nasce com todos, código que conhece um escopo novo antes da migração que o adiciona ao check de `oauth_access_tokens` quebra a emissão sem `scope` com `503` — a migração (a `012`, para `categorias:corrigir`) roda **antes** do merge/deploy. O webhook da Pluggy (`PLUGGY_WEBHOOK_SECRET`) e a reconciliação agendada (`CRON_SECRET`) têm autenticação própria e não usam OAuth2.
+Sem `scope` no pedido, o token nasce com todos; pedir um subconjunto limita o token, e escopo desconhecido retorna `400 invalid_scope`. **Ordem de ativação do escopo novo:** como token sem `scope` nasce com todos, código que conhece um escopo novo antes da migração que o adiciona ao check de `oauth_access_tokens` quebra a emissão sem `scope` com `503` — a migração (a `012`, para `categorias:corrigir`; a `013`, para `contas:ler`) roda **antes** do merge/deploy. O webhook da Pluggy (`PLUGGY_WEBHOOK_SECRET`) e a reconciliação agendada (`CRON_SECRET`) têm autenticação própria e não usam OAuth2.
 
 ### Configuração
 
@@ -332,6 +333,23 @@ curl -s https://SUA-API.vercel.app/saude/itens \
 | `stale` | Última verificação há mais de 2 horas | Verificar a reconciliação e os logs da API |
 
 Ativação: execute [sql/005_item_health.sql](sql/005_item_health.sql) uma única vez no SQL Editor do Supabase. Além da tabela de saúde, ele atualiza o check de escopos de `oauth_access_tokens` para incluir `saude:ler` (sem isso, emitir token com o escopo novo falha). Depois, execute [sql/006_item_health_managed_externally.sql](sql/006_item_health_managed_externally.sql) para o status `managed_externally` dos itens Meu Pluggy poder ser gravado — sem ele, a reconciliação e a coleta funcionam normalmente, mas o registro de saúde desses itens degrada com warning até a migração rodar. Nenhuma variável de ambiente nova.
+
+## Saldos das contas
+
+`GET /contas/saldos` (escopo `contas:ler`) consulta as contas dos itens em `PLUGGY_ITEM_IDS` na Pluggy e devolve, por item, as contas (corrente e cartão) com saldo em centavos com sinal (`saldo_centavos`, `null` quando a Pluggy não informa), moeda e `atualizado_em` quando presente, mais `total_contas_correntes_brl_centavos` somando só as contas-correntes em BRL. Falha em um item não derruba os outros: o item volta com `erro` estruturado. Número de conta, agência e documentos nunca são expostos.
+
+**Frescor:** os itens são proxy do Meu Pluggy, então o saldo reflete a última atualização do portal (a cada 24 horas ou sync manual), não o saldo em tempo real do banco — `atualizado_em` indica essa idade.
+
+```bash
+curl -s https://SUA-API.vercel.app/contas/saldos \
+  -H "Authorization: Bearer <access_token com escopo contas:ler>"
+# {"consultado_em":"...","itens":[{"item_id":"...","contas":[
+#   {"conta_id":"...","tipo":"BANK","subtipo":"CHECKING_ACCOUNT",
+#    "moeda":"BRL","saldo_centavos":190846,"atualizado_em":"..."}]}],
+#  "total_contas_correntes_brl_centavos":190846}
+```
+
+Ativação: execute [sql/013_contas_ler_escopo.sql](sql/013_contas_ler_escopo.sql) no SQL Editor do Supabase **antes** do merge/deploy (ordem obrigatória, como na `012`: token sem `scope` nasce com todos os escopos e o check do banco precisa aceitar `contas:ler`). Nenhuma variável de ambiente nova.
 
 ## Categorização
 
