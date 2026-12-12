@@ -41,8 +41,7 @@ export class FinanceController {
    * cofre seguro do Muse, que guarda um único segredo e o injeta num
    * cabeçalho. Precedência do secret: X-Client-Secret > Basic > corpo;
    * secret presente em mais de um lugar nunca é combinado, o de maior
-   * precedência é o único verificado. Erros seguem o formato OAuth2
-   * (error/error_description); tentativas falhas repetidas do mesmo IP
+   * precedência é o único verificado. Tentativas falhas repetidas do mesmo IP
    * são limitadas (429 + Retry-After), qualquer que seja a forma usada.
    */
   oauthToken: RequestHandler = async (request, response, next) => {
@@ -50,14 +49,14 @@ export class FinanceController {
       response.set('Cache-Control', 'no-store');
       response.set('Pragma', 'no-cache');
       if (!this.oauth) {
-        response.status(503).json({ error: 'temporarily_unavailable', error_description: 'OAuth2 não configurado no servidor' });
+        response.status(503).json({ erro: { codigo: 'temporarily_unavailable', mensagem: 'OAuth2 não configurado no servidor' } });
         return;
       }
       const ip = request.ip ?? 'desconhecido';
       const retryAfter = this.tokenRateLimiter.retryAfterSeconds(ip);
       if (retryAfter > 0) {
         response.set('Retry-After', String(retryAfter));
-        response.status(429).json({ error: 'temporarily_unavailable', error_description: 'Muitas tentativas falhas; tente novamente mais tarde' });
+        response.status(429).json({ erro: { codigo: 'temporarily_unavailable', mensagem: 'Muitas tentativas falhas; tente novamente mais tarde' } });
         return;
       }
       const body = (request.body ?? {}) as Record<string, unknown>;
@@ -102,7 +101,7 @@ export class FinanceController {
             this.tokenRateLimiter.recordFailure(ip);
             if (basicAuth) response.set('WWW-Authenticate', 'Basic realm="muse-finance-api"');
           }
-          response.status(error.status).json({ error: error.error, error_description: error.description });
+          response.status(error.status).json({ erro: { codigo: error.error, mensagem: error.description } });
           return;
         }
         throw error;
@@ -143,11 +142,11 @@ export class FinanceController {
    */
   reconcile: RequestHandler = async (_request, response, next) => {
     try {
-      if (!this.reconcileService) { response.status(503).json({ error: 'Reconciliação não configurada' }); return; }
+      if (!this.reconcileService) { response.status(503).json({ erro: { codigo: 'temporarily_unavailable', mensagem: 'Reconciliação não configurada' } }); return; }
       const itemIds = configuredItemIds();
       if (itemIds.length === 0) {
         console.error('PLUGGY_ITEM_IDS não configurado; reconciliação ignorada');
-        response.status(503).json({ error: 'PLUGGY_ITEM_IDS não configurado' });
+        response.status(503).json({ erro: { codigo: 'temporarily_unavailable', mensagem: 'PLUGGY_ITEM_IDS não configurado' } });
         return;
       }
       const logId = await this.repository.log('cron/reconcile', null, { item_ids: itemIds }).catch(() => null);
@@ -162,7 +161,7 @@ export class FinanceController {
       const parsed = webhookSchema.safeParse(request.body);
       if (!parsed.success || (relevantEvents.has(parsed.data.event) && !z.string().uuid().safeParse(parsed.data.itemId).success)) throw new BadRequest('Payload inválido');
       const payload = parsed.data;
-      if (payload.clientId && payload.clientId !== process.env.PLUGGY_CLIENT_ID) { response.status(403).json({ error: 'Forbidden' }); return; }
+      if (payload.clientId && payload.clientId !== process.env.PLUGGY_CLIENT_ID) { response.status(403).json({ erro: { codigo: 'forbidden', mensagem: 'Forbidden' } }); return; }
       const logId = await this.repository.log(payload.event, payload.itemId ?? null, payload);
       try {
         if (relevantEvents.has(payload.event)) {
@@ -219,10 +218,7 @@ export class FinanceController {
       response.json(await this.health.health());
     } catch (error) {
       console.error('Saúde dos itens indisponível (migração 005 aplicada?)', error instanceof Error ? error.message : 'erro desconhecido');
-      response.status(503).json({
-        error: 'Saúde dos itens indisponível',
-        detalhe: 'A tabela pluggy_item_health ainda não existe; rode sql/005_item_health.sql no Supabase.'
-      });
+      response.status(503).json({ erro: { codigo: 'temporarily_unavailable', mensagem: 'Saúde dos itens indisponível; verifique as migrações 005/006 no Supabase.' } });
     }
   };
   reviewPending: RequestHandler = async (_request, response, next) => {

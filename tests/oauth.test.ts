@@ -132,7 +132,7 @@ describe('POST /oauth/token', () => {
       .type('form')
       .send({ grant_type: 'client_credentials', client_id: CLIENT_ID, client_secret: CLIENT_SECRET });
     expect(headerWrong.status).toBe(401);
-    expect(headerWrong.body.error).toBe('invalid_client');
+    expect(headerWrong.body.erro).toEqual({ codigo: 'invalid_client', mensagem: expect.any(String) });
     expect(store.records.size).toBe(1);
   });
 
@@ -142,14 +142,14 @@ describe('POST /oauth/token', () => {
       .type('form')
       .send({ grant_type: 'client_credentials', client_id: CLIENT_ID });
     expect(wrongSecret.status).toBe(401);
-    expect(wrongSecret.body.error).toBe('invalid_client');
+    expect(wrongSecret.body.erro.codigo).toBe('invalid_client');
 
     const missingClientId = await request(app).post('/oauth/token')
       .set('X-Client-Secret', CLIENT_SECRET)
       .type('form')
       .send({ grant_type: 'client_credentials' });
     expect(missingClientId.status).toBe(400);
-    expect(missingClientId.body.error).toBe('invalid_request');
+    expect(missingClientId.body.erro.codigo).toBe('invalid_request');
     expect(store.records.size).toBe(0);
   });
 
@@ -174,24 +174,24 @@ describe('POST /oauth/token', () => {
     const wrongSecret = await request(app).post('/oauth/token').type('form')
       .send({ grant_type: 'client_credentials', client_id: CLIENT_ID, client_secret: 'errado' });
     expect(wrongSecret.status).toBe(400);
-    expect(wrongSecret.body.error).toBe('invalid_client');
+    expect(wrongSecret.body.erro.codigo).toBe('invalid_client');
 
     const wrongBasic = await request(app).post('/oauth/token')
       .set('Authorization', `Basic ${Buffer.from(`${CLIENT_ID}:errado`).toString('base64')}`)
       .type('form').send({ grant_type: 'client_credentials' });
     expect(wrongBasic.status).toBe(401);
-    expect(wrongBasic.body.error).toBe('invalid_client');
+    expect(wrongBasic.body.erro.codigo).toBe('invalid_client');
     expect(wrongBasic.headers['www-authenticate']).toContain('Basic');
 
     const wrongGrant = await request(app).post('/oauth/token').type('form')
       .send({ grant_type: 'password', client_id: CLIENT_ID, client_secret: CLIENT_SECRET });
     expect(wrongGrant.status).toBe(400);
-    expect(wrongGrant.body.error).toBe('unsupported_grant_type');
+    expect(wrongGrant.body.erro.codigo).toBe('unsupported_grant_type');
 
     const wrongScope = await request(app).post('/oauth/token').type('form')
       .send({ grant_type: 'client_credentials', client_id: CLIENT_ID, client_secret: CLIENT_SECRET, scope: 'admin' });
     expect(wrongScope.status).toBe(400);
-    expect(wrongScope.body.error).toBe('invalid_scope');
+    expect(wrongScope.body.erro.codigo).toBe('invalid_scope');
     expect(store.records.size).toBe(0);
   });
 
@@ -201,7 +201,7 @@ describe('POST /oauth/token', () => {
     const response = await request(app).post('/oauth/token').type('form')
       .send({ grant_type: 'client_credentials', client_id: CLIENT_ID, client_secret: CLIENT_SECRET });
     expect(response.status).toBe(503);
-    expect(response.body.error).toBe('temporarily_unavailable');
+    expect(response.body.erro.codigo).toBe('temporarily_unavailable');
     expect(store.records.size).toBe(0);
   });
 
@@ -210,7 +210,7 @@ describe('POST /oauth/token', () => {
     const response = await request(app).post('/oauth/token').type('form')
       .send({ grant_type: 'client_credentials', client_id: CLIENT_ID, client_secret: CLIENT_SECRET });
     expect(response.status).toBe(503);
-    expect(response.body.error).toBe('temporarily_unavailable');
+    expect(response.body.erro.codigo).toBe('temporarily_unavailable');
   });
 
   it('limita tentativas falhas repetidas do mesmo IP', async () => {
@@ -239,6 +239,7 @@ describe('rotas protegidas por escopo', () => {
       .post('/sync/item/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa')
       .set('Authorization', `Bearer ${token}`);
     expect(sync.status).toBe(403);
+    expect(sync.body.erro).toEqual({ codigo: 'insufficient_scope', mensagem: 'Escopo necessário: sync:executar' });
     expect(sync.headers['www-authenticate']).toContain('insufficient_scope');
     const review = await request(app).get('/revisao/categorias').set('Authorization', `Bearer ${token}`);
     expect(review.status).toBe(403);
@@ -273,10 +274,10 @@ describe('rotas protegidas por escopo', () => {
     expect((await request(app).get('/transacoes').set('Authorization', `Bearer ${token}`)).status).toBe(200);
   });
 
-  it('degrada sem a tabela: OAuth2 401, token fixo intacto', async () => {
+  it('degrada sem a tabela: OAuth2 503, token fixo intacto', async () => {
     const token = await issueToken(app);
     store.fail = true;
-    expect((await request(app).get('/transacoes').set('Authorization', `Bearer ${token}`)).status).toBe(401);
+    expect((await request(app).get('/transacoes').set('Authorization', `Bearer ${token}`)).status).toBe(503);
     expect((await request(app).get('/transacoes').set('Authorization', 'Bearer token-fixo')).status).toBe(200);
   });
 

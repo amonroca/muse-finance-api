@@ -5,7 +5,7 @@ import { Transaction } from '../types/domain';
 
 const timestamp = z.string().datetime({ offset: true });
 const cursorSchema = z.object({ time: timestamp, id: z.string().min(1).max(256), since: timestamp.nullable() }).strict();
-const querySchema = z.object({ desde: timestamp.optional(), limite: z.string().regex(/^[1-9]\d*$/).transform(Number).pipe(z.number().int().max(500)).optional(), cursor: z.string().min(1).max(2048).optional() }).strict();
+const querySchema = z.object({ desde: timestamp.optional(), limite: z.string().regex(/^[1-9]\d*$/).transform(Number).pipe(z.number().int().max(500)).optional(), cursor: z.string().min(1).max(2048).optional() });
 export class BadRequest extends Error {}
 
 export function parsePageQuery(input: unknown): PageQuery {
