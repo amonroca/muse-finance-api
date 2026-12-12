@@ -12,7 +12,7 @@
 create table if not exists public.pluggy_item_health (
     item_id text primary key check (length(trim(item_id)) > 0),
     status text not null check (
-        status in ('ok', 'needs_attention', 'error', 'updating', 'desconhecido')
+        status in ('ok', 'managed_externally', 'needs_attention', 'error', 'updating', 'desconhecido')
     ),
     detalhe text,
     pluggy_status text,

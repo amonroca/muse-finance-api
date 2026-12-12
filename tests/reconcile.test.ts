@@ -65,6 +65,43 @@ describe('ReconcileService', () => {
     expect(result?.outcome).toBe('needs_attention');
   });
 
+  it('item Meu Pluggy (400 MEU_PLUGGY_ITEM_UPDATE_NOT_ALLOWED) vira managed_externally e sincroniza o disponível', async () => {
+    const pluggy = fakePluggy({
+      requestItemUpdate: vi.fn(async () => {
+        throw new PluggyError(400, 'MEU_PLUGGY_ITEM_UPDATE_NOT_ALLOWED', 'Pluggy request failed (400 MEU_PLUGGY_ITEM_UPDATE_NOT_ALLOWED): MeuPluggy item cant be updated');
+      }),
+      itemStatus: vi.fn(async () => item('UPDATED'))
+    });
+    const sync = fakeSync(async () => 5);
+    const [result] = await new ReconcileService(pluggy, sync, instant).reconcile([ITEM]);
+    expect(result).toMatchObject({ outcome: 'managed_externally', status: 'UPDATED', transacoes_processadas: 5, error: null });
+    expect(sync.syncItem).toHaveBeenCalledWith(ITEM);
+  });
+
+  it('item Meu Pluggy reconhecido pela mensagem, sem código na resposta', async () => {
+    const pluggy = fakePluggy({
+      requestItemUpdate: vi.fn(async () => {
+        throw new PluggyError(400, null, 'Pluggy request failed (400): MeuPluggy item cant be updated');
+      }),
+      itemStatus: vi.fn(async () => item('UPDATED'))
+    });
+    const [result] = await new ReconcileService(pluggy, fakeSync(async () => 1), instant).reconcile([ITEM]);
+    expect(result).toMatchObject({ outcome: 'managed_externally', transacoes_processadas: 1, error: null });
+  });
+
+  it('item Meu Pluggy com erro de login refletido continua needs_attention de verdade', async () => {
+    const pluggy = fakePluggy({
+      requestItemUpdate: vi.fn(async () => {
+        throw new PluggyError(400, 'MEU_PLUGGY_ITEM_UPDATE_NOT_ALLOWED', 'MeuPluggy item cant be updated');
+      }),
+      itemStatus: vi.fn(async () => ({ ...item('LOGIN_ERROR'), error: { code: 'LOGIN_ERROR', message: 'credenciais inválidas' } }))
+    });
+    const sync = fakeSync(async () => 0);
+    const [result] = await new ReconcileService(pluggy, sync, instant).reconcile([ITEM]);
+    expect(result).toMatchObject({ outcome: 'needs_attention', status: 'LOGIN_ERROR', transacoes_processadas: null });
+    expect(sync.syncItem).not.toHaveBeenCalled();
+  });
+
   it('erro em um item não impede os demais', async () => {
     const other = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
     const pluggy = fakePluggy({

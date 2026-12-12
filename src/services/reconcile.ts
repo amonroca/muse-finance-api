@@ -3,11 +3,12 @@ import { SyncService } from './sync';
 import { ItemHealthService } from './item-health';
 
 export type ReconcileOutcome =
-  | 'updated'          // atualização concluída e transações sincronizadas
-  | 'skipped_too_soon' // Pluggy recusou por intervalo mínimo (409); sincronizou o que já havia
-  | 'pending'          // ainda UPDATING ao fim do orçamento de espera; o webhook item/updated sincroniza depois
-  | 'needs_attention'  // MFA/credenciais: só o usuário resolve (portal Meu Pluggy / Pluggy Connect)
-  | 'error';           // falha inesperada neste item; os demais continuam
+  | 'updated'            // atualização concluída e transações sincronizadas
+  | 'skipped_too_soon'   // Pluggy recusou por intervalo mínimo (409); sincronizou o que já havia
+  | 'managed_externally' // item Meu Pluggy: update via API não permitido; sincronizou o que já havia
+  | 'pending'            // ainda UPDATING ao fim do orçamento de espera; o webhook item/updated sincroniza depois
+  | 'needs_attention'    // MFA/credenciais: só o usuário resolve (portal Meu Pluggy / Pluggy Connect)
+  | 'error';             // falha inesperada neste item; os demais continuam
 
 export interface ReconcileItemResult {
   item_id: string;
@@ -29,6 +30,23 @@ export interface ReconcileOptions {
 }
 
 const NEEDS_ATTENTION = new Set(['WAITING_USER_INPUT', 'LOGIN_ERROR', 'INVALID_CREDENTIALS']);
+
+/**
+ * Itens criados dentro do Meu Pluggy não aceitam update via API
+ * (issue #31): o PATCH responde 400 MEU_PLUGGY_ITEM_UPDATE_NOT_ALLOWED.
+ * O Meu Pluggy atualiza as conexões originais a cada 24h (ou manualmente
+ * no portal) e o item proxy reflete — não é erro nem ação do usuário.
+ * Reconhece pelo código quando disponível, com fallback para a mensagem
+ * (a resposta real nem sempre traz o código).
+ */
+export function isMeuPluggyManaged(error: unknown): boolean {
+  return error instanceof PluggyError
+    && (error.code === 'MEU_PLUGGY_ITEM_UPDATE_NOT_ALLOWED'
+      || /MeuPluggy item can'?t be updated/i.test(error.message));
+}
+
+export const MANAGED_EXTERNALLY_DETAIL =
+  'Item gerenciado pelo Meu Pluggy: atualização automática a cada 24h pelo portal (ou manual); a reconciliação apenas coleta as transações já disponíveis.';
 
 /**
  * Reconciliação periódica (issue #1): pede à Pluggy a atualização de cada item
@@ -59,6 +77,9 @@ export class ReconcileService {
   /** Alimenta o estado de saúde (issue #2); nunca quebra a reconciliação. */
   private async recordHealth(result: ReconcileItemResult): Promise<void> {
     if (!this.options.health) return;
+    const sincronizou = result.outcome === 'updated'
+      || result.outcome === 'skipped_too_soon'
+      || result.outcome === 'managed_externally';
     const status = result.outcome === 'updated' || result.outcome === 'skipped_too_soon'
       ? 'ok'
       : result.outcome === 'pending'
@@ -67,9 +88,9 @@ export class ReconcileService {
     await this.options.health.record({
       itemId: result.item_id,
       status,
-      detalhe: result.error,
+      detalhe: result.outcome === 'managed_externally' ? MANAGED_EXTERNALLY_DETAIL : result.error,
       pluggyStatus: result.status,
-      sincronizou: result.outcome === 'updated' || result.outcome === 'skipped_too_soon',
+      sincronizou,
       fonte: 'reconcile'
     });
   }
@@ -90,10 +111,22 @@ export class ReconcileService {
     };
     let item: PluggyItemStatus;
     let skippedTooSoon = false;
+    let managedExternally = false;
     try {
       item = await this.pluggy.requestItemUpdate(itemId);
     } catch (error) {
-      if (error instanceof PluggyError && error.status === 409) {
+      if (isMeuPluggyManaged(error)) {
+        // Item Meu Pluggy (issue #31): update via API não é permitido e
+        // não há ação do usuário que mude isso. Segue para sincronizar as
+        // transações que o Meu Pluggy já coletou (atualização de 24h ou
+        // manual no portal) — é a coleta que dá frescor ao fluxo.
+        managedExternally = true;
+        try {
+          item = await this.pluggy.itemStatus(itemId);
+        } catch (statusError) {
+          return { ...base, error: message(statusError) };
+        }
+      } else if (error instanceof PluggyError && error.status === 409) {
         // Intervalo mínimo entre atualizações ainda não passou: não é falha.
         // Ainda assim sincroniza o que a Pluggy já coletou, caso um webhook
         // tenha sido perdido — é o papel da reconciliação.
@@ -135,11 +168,14 @@ export class ReconcileService {
       console.error(`Reconciliação: item ${itemId} em ${item.status}; requer ação do usuário no portal Meu Pluggy`);
       return { ...result, outcome: 'needs_attention', error: item.error?.message ?? `Item em ${item.status}` };
     }
-    // UPDATED, OUTDATED (coleta parcial/com erro recuperável) ou 409:
-    // sincroniza o que estiver disponível; upserts tornam isso idempotente.
+    // UPDATED, OUTDATED (coleta parcial/com erro recuperável), 409 ou item
+    // Meu Pluggy: sincroniza o que estiver disponível; upserts tornam
+    // isso idempotente.
     try {
       result.transacoes_processadas = await this.sync.syncItem(itemId);
-      result.outcome = skippedTooSoon ? 'skipped_too_soon' : 'updated';
+      result.outcome = managedExternally
+        ? 'managed_externally'
+        : skippedTooSoon ? 'skipped_too_soon' : 'updated';
       return result;
     } catch (error) {
       console.error(`Reconciliação: falha ao sincronizar o item ${itemId}: ${message(error)}`);
