@@ -10,6 +10,7 @@ export function routes(controller: FinanceController, oauth: OAuthService): Rout
   router.get('/transacoes', requireScope('transacoes:ler', oauth), controller.list);
   router.post('/sync/item/:itemId', requireScope('sync:executar', oauth), controller.manualSync);
   router.post('/webhooks/pluggy', webhookAuth, controller.webhook);
+  router.get('/saude/itens', requireScope('saude:ler', oauth), controller.itemHealth);
   router.get('/revisao/categorias', requireScope('revisao:ler', oauth), controller.reviewPending);
   router.post('/revisao/categorias/confirmar', requireScope('revisao:confirmar', oauth), controller.reviewConfirm);
   // Reconciliação agendada: cron do Supabase (POST) e da Vercel (GET).

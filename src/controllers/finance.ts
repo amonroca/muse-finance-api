@@ -5,14 +5,24 @@ import { BadRequest, pageResponse, parsePageQuery } from '../services/pagination
 import { configuredItemIds, ReconcileService } from '../services/reconcile';
 import { SyncService } from '../services/sync';
 import { ReviewService } from '../services/review';
+import { ItemHealthService } from '../services/item-health';
 import { OAuthError, OAuthService, TokenRateLimiter } from '../services/oauth';
 import { categories } from '../types/domain';
 
-const webhookSchema = z.object({ event: z.string().min(1).max(100), itemId: z.string().min(1).max(256).optional(), clientId: z.string().optional() }).passthrough();
+const webhookSchema = z.object({
+  event: z.string().min(1).max(100),
+  itemId: z.string().min(1).max(256).optional(),
+  clientId: z.string().optional(),
+  // Eventos de erro da Pluggy podem trazer o detalhe aqui; tudo opcional.
+  error: z.object({ code: z.string().optional(), message: z.string().optional() }).passthrough().nullish(),
+  status: z.string().optional()
+}).passthrough();
 const relevantEvents = new Set(['item/created', 'item/updated', 'transactions/created', 'transactions/updated']);
+const NEEDS_ATTENTION_HINT = /login|mfa|credential|waiting_user_input|user_input/i;
 
 export class FinanceController {
   private readonly review: ReviewService;
+  private readonly health: ItemHealthService;
   private readonly tokenRateLimiter = new TokenRateLimiter();
   constructor(
     private readonly repository: FinanceRepository,
@@ -21,6 +31,7 @@ export class FinanceController {
     private readonly oauth?: OAuthService
   ) {
     this.review = new ReviewService(repository);
+    this.health = new ItemHealthService(repository);
   }
   /**
    * Emissão de access_token OAuth2 (issue #6): fluxo client credentials.
@@ -109,8 +120,17 @@ export class FinanceController {
   manualSync: RequestHandler = async (request, response, next) => {
     try {
       const itemId = z.string().uuid().parse(request.params.itemId);
-      const total = await this.sync.syncItem(itemId);
-      response.json({ item_id: itemId, transacoes_processadas: total });
+      try {
+        const total = await this.sync.syncItem(itemId);
+        await this.health.record({ itemId, status: 'ok', detalhe: null, sincronizou: true, fonte: 'sync_manual' });
+        response.json({ item_id: itemId, transacoes_processadas: total });
+      } catch (error) {
+        await this.health.record({
+          itemId, status: 'error', fonte: 'sync_manual',
+          detalhe: error instanceof Error ? error.message : 'Falha no sync manual'
+        });
+        throw error;
+      }
     } catch (error) { next(error instanceof z.ZodError ? new BadRequest('itemId inválido') : error); }
   };
   /**
@@ -146,15 +166,64 @@ export class FinanceController {
       const logId = await this.repository.log(payload.event, payload.itemId ?? null, payload);
       try {
         if (relevantEvents.has(payload.event)) {
-          await this.sync.syncItem(payload.itemId!);
+          try {
+            await this.sync.syncItem(payload.itemId!);
+          } catch (error) {
+            await this.health.record({
+              itemId: payload.itemId!, status: 'error', fonte: 'webhook',
+              pluggyStatus: payload.status ?? null,
+              detalhe: error instanceof Error ? error.message : 'Falha ao sincronizar via webhook'
+            });
+            throw error;
+          }
+          await this.health.record({
+            itemId: payload.itemId!, status: 'ok', detalhe: null,
+            pluggyStatus: payload.status ?? null, sincronizou: true, fonte: 'webhook'
+          });
           await this.repository.logStatus(logId, 'completed');
-        } else await this.repository.logStatus(logId, 'ignored');
+        } else if (payload.event.includes('error') && payload.itemId
+          && z.string().uuid().safeParse(payload.itemId).success) {
+          // item/error e afins (issue #2): registra o estado em vez de
+          // ignorar. Erros de login/MFA são needs_attention (só o usuário
+          // resolve no portal); os demais são error.
+          const code = payload.error?.code ?? '';
+          const detail = payload.error?.message ?? `Evento ${payload.event} da Pluggy`;
+          await this.health.record({
+            itemId: payload.itemId,
+            status: NEEDS_ATTENTION_HINT.test(`${code} ${payload.status ?? ''}`) ? 'needs_attention' : 'error',
+            detalhe: code ? `${code}: ${detail}` : detail,
+            pluggyStatus: payload.status ?? null,
+            fonte: 'webhook'
+          });
+          await this.repository.logStatus(logId, 'completed');
+        } else {
+          // Evento desconhecido: fica registrado em webhook_events como
+          // ignorado, sem tocar o estado de saúde (não sobrescrever um
+          // needs_attention conhecido com "desconhecido").
+          await this.repository.logStatus(logId, 'ignored');
+        }
       } catch (error) {
         await this.repository.logStatus(logId, 'failed');
         throw error;
       }
       response.status(200).json({ ok: true });
     } catch (error) { next(error); }
+  };
+  /**
+   * Saúde dos itens da Pluggy (issue #2): estado persistido de cada item,
+   * desde quando, última sincronização ok, falhas consecutivas e ação
+   * recomendada. Sem a tabela da migração 005, responde 503 explicando.
+   */
+  itemHealth: RequestHandler = async (_request, response, _next) => {
+    try {
+      response.json(await this.health.health());
+    } catch (error) {
+      console.error('Saúde dos itens indisponível (migração 005 aplicada?)', error instanceof Error ? error.message : 'erro desconhecido');
+      response.status(503).json({
+        error: 'Saúde dos itens indisponível',
+        detalhe: 'A tabela pluggy_item_health ainda não existe; rode sql/005_item_health.sql no Supabase.'
+      });
+    }
   };
   reviewPending: RequestHandler = async (_request, response, next) => {
     try {

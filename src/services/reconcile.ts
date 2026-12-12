@@ -1,5 +1,6 @@
 import { PluggyClient, PluggyError, PluggyItemStatus } from './pluggy';
 import { SyncService } from './sync';
+import { ItemHealthService } from './item-health';
 
 export type ReconcileOutcome =
   | 'updated'          // atualização concluída e transações sincronizadas
@@ -18,6 +19,8 @@ export interface ReconcileItemResult {
 }
 
 export interface ReconcileOptions {
+  /** Registro de saúde dos itens (issue #2); opcional para testes/legado. */
+  health?: ItemHealthService;
   /** Tempo máximo total aguardando itens saírem de UPDATING (a função Vercel tem 60s). */
   waitBudgetMs?: number;
   pollIntervalMs?: number;
@@ -46,9 +49,29 @@ export class ReconcileService {
     const deadline = this.now() + waitBudgetMs;
     const results: ReconcileItemResult[] = [];
     for (const itemId of itemIds) {
-      results.push(await this.reconcileItem(itemId, deadline));
+      const result = await this.reconcileItem(itemId, deadline);
+      results.push(result);
+      await this.recordHealth(result);
     }
     return results;
+  }
+
+  /** Alimenta o estado de saúde (issue #2); nunca quebra a reconciliação. */
+  private async recordHealth(result: ReconcileItemResult): Promise<void> {
+    if (!this.options.health) return;
+    const status = result.outcome === 'updated' || result.outcome === 'skipped_too_soon'
+      ? 'ok'
+      : result.outcome === 'pending'
+        ? 'updating'
+        : result.outcome;
+    await this.options.health.record({
+      itemId: result.item_id,
+      status,
+      detalhe: result.error,
+      pluggyStatus: result.status,
+      sincronizou: result.outcome === 'updated' || result.outcome === 'skipped_too_soon',
+      fonte: 'reconcile'
+    });
   }
 
   private now(): number {

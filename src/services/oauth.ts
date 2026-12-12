@@ -27,7 +27,8 @@ export const oauthScopes = [
   'transacoes:ler',
   'sync:executar',
   'revisao:ler',
-  'revisao:confirmar'
+  'revisao:confirmar',
+  'saude:ler'
 ] as const;
 export type OAuthScope = typeof oauthScopes[number];
 
