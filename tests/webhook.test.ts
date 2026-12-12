@@ -97,6 +97,7 @@ describe('processamento de webhook Pluggy', () => {
   });
 
   it('registra falha do sync sem expor detalhes na resposta', async () => {
+    const log = vi.spyOn(console, 'error').mockImplementation(() => undefined);
     sync.syncItem.mockRejectedValueOnce(new Error('detalhe privado'));
     const response = await enviar({ event: 'item/updated', itemId });
     expect(response.status).toBe(500);
@@ -105,6 +106,10 @@ describe('processamento de webhook Pluggy', () => {
       itemId, status: 'error', detalhe: 'detalhe privado', pluggyStatus: null, fonte: 'webhook'
     });
     expect(repository.logStatus).toHaveBeenCalledWith(1, 'failed');
+    expect(log).toHaveBeenCalledWith({
+      mensagem: 'Falha ao processar requisição', rota: '/webhooks/pluggy', item: itemId, evento: 'item/updated'
+    });
+    expect(JSON.stringify(log.mock.calls)).not.toContain('detalhe privado');
   });
 
   it('registra e ignora evento desconhecido sem sincronizar ou alterar saúde', async () => {

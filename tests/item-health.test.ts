@@ -304,6 +304,19 @@ describe('webhooks e endpoint /saude/itens', () => {
     expect(response.body.itens[0].acao_recomendada).toContain('Meu Pluggy');
   });
 
+  it('GET /saude/itens inclui itens configurados mesmo com tabela vazia', async () => {
+    vi.stubEnv('PLUGGY_ITEM_IDS', ITEM);
+    try {
+      const { app } = buildApp(new MemoryHealthStore());
+      const token = await issueToken(app, 'saude:ler');
+      const response = await request(app).get('/saude/itens').auth(token, { type: 'bearer' });
+      expect(response.status).toBe(200);
+      expect(response.body).toMatchObject({
+        ok: false, itens: [{ item_id: ITEM, status: 'desconhecido', ultima_verificacao: null }]
+      });
+    } finally { vi.unstubAllEnvs(); }
+  });
+
   it('sem a tabela, /saude/itens responde 503 e o webhook continua funcionando', async () => {
     const store = new MemoryHealthStore();
     store.fail = true;

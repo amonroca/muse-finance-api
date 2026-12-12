@@ -20,6 +20,8 @@
  * só o endpoint de leitura responde 503 explicando a migração pendente.
  */
 
+import { registrarLog } from './log';
+
 export type ItemHealthStatus =
   | 'ok'
   | 'managed_externally' // item Meu Pluggy: update é do portal (24h), estado normal (issue #31)
@@ -140,10 +142,7 @@ export class ItemHealthService {
         // Alerta de transição: uma vez por entrada no estado, com registro
         // distinto em webhook_events — não uma linha igual às outras a
         // cada hora. Permanecer no estado só sobe o contador.
-        console.error(
-          `Saúde do item ${observation.itemId}: ${previous?.status ?? 'desconhecido'} -> ${observation.status}` +
-          `${record.detalhe ? ` (${record.detalhe})` : ''} [fonte: ${observation.fonte}]`
-        );
+        registrarLog('erro', 'Saúde do item em falha', { item: observation.itemId, evento: 'item/health-alert' });
         await this.logTransition('item/health-alert', record, previous?.status ?? null, observation.fonte);
       } else if (recovered) {
         console.info(`Saúde do item ${observation.itemId}: recuperado (${previous.status} -> ${observation.status}) [fonte: ${observation.fonte}]`);

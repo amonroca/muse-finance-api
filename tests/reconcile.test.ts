@@ -184,13 +184,14 @@ describe('endpoint /cron/reconcile', () => {
     process.env.PLUGGY_ITEM_IDS = ITEM;
     vi.mocked(reconcile.reconcile).mockResolvedValueOnce([
       { item_id: ITEM, outcome: 'error', status: null, execution_status: null, transacoes_processadas: null, contas_ignoradas: null, error: 'detalhe sensível' },
-      { item_id: ITEM, outcome: 'pending', status: 'UPDATING', execution_status: null, transacoes_processadas: null, contas_ignoradas: null, error: null }
+      { item_id: ITEM, outcome: 'pending', status: 'UPDATING', execution_status: null, transacoes_processadas: null, contas_ignoradas: null, error: null },
+      { item_id: ITEM, outcome: 'needs_attention', status: 'LOGIN_ERROR', execution_status: null, transacoes_processadas: null, contas_ignoradas: null, error: 'detalhe sensível' }
     ]);
     const response = await request(app).post('/cron/reconcile').auth(process.env.CRON_SECRET, { type: 'bearer' });
     expect(response.body.ok).toBe(false);
     expect(repository.log).toHaveBeenCalledWith('cron/reconcile-summary', null, {
-      itens: [{ item_id: ITEM, outcome: 'error' }, { item_id: ITEM, outcome: 'pending' }],
-      sincronizados: 0, falhas: 1, ignorados: 1
+      itens: [{ item_id: ITEM, outcome: 'error' }, { item_id: ITEM, outcome: 'pending' }, { item_id: ITEM, outcome: 'needs_attention' }],
+      sincronizados: 0, falhas: 2, ignorados: 1
     });
     expect(repository.logStatus).toHaveBeenCalledWith(1, 'failed');
   });

@@ -305,7 +305,7 @@ export class FinanceController {
       };
       try {
         const resumoId = await this.repository.log('cron/reconcile-summary', null, resumo);
-        await this.repository.logStatus(resumoId, failed ? 'failed' : 'completed');
+        await this.repository.logStatus(resumoId, resumo.falhas > 0 ? 'failed' : 'completed');
       } catch {
         registrarLog('aviso', 'Falha ao registrar resumo da reconciliação', {
           rota: '/cron/reconcile', evento: 'cron/reconcile-summary'
@@ -322,6 +322,10 @@ export class FinanceController {
           && !z.string().uuid().safeParse(parsed.data.itemId).success)
         || (parsed.data.event === 'transactions/deleted' && !parsed.data.transactionIds)) throw new BadRequest('Payload inválido');
       const payload = parsed.data;
+      if (relevantEvents.has(payload.event) || deletedEvents.has(payload.event) || payload.event === 'item/error') {
+        response.locals.evento = payload.event;
+        response.locals.item = payload.itemId;
+      }
       if (payload.clientId && payload.clientId !== process.env.PLUGGY_CLIENT_ID) { response.status(403).json({ erro: { codigo: 'forbidden', mensagem: 'Forbidden' } }); return; }
       const logId = await this.repository.log(payload.event, payload.itemId ?? null, payload);
       try {
