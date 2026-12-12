@@ -34,7 +34,10 @@ export const oauthScopes = [
   // escopos, então código com escopo novo antes da migração sql/012
   // (check de escopos no banco) quebra a emissão com 503. A migração
   // roda antes do deploy.
-  'categorias:corrigir'
+  'categorias:corrigir',
+  // Saldos das contas (GET /contas/saldos). Mesma atenção de ordem:
+  // migração sql/013 (check de escopos) antes do deploy.
+  'contas:ler'
 ] as const;
 export type OAuthScope = typeof oauthScopes[number];
 
