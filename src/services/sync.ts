@@ -1,4 +1,4 @@
-import { mapTransaction } from '../mappers/transaction';
+import { mapTransaction, pluggyTransactionSchema } from '../mappers/transaction';
 import { FinanceRepository } from '../repositories/finance';
 import { PluggyClient } from './pluggy';
 import { ExchangeRateService } from './exchange-rate';
@@ -13,15 +13,24 @@ export class SyncService {
       for await (const page of this.pluggy.transactions(account.id, dateFrom)) {
         const transactions = [];
         for (const raw of page) {
-          let normalized = raw;
-          if (raw.currencyCode === 'USD') {
-            normalized = {
-              ...raw,
-              amount: await this.exchangeRate.usdToBrl(raw.amount, raw.date),
-              currencyCode: 'BRL'
-            };
+          const parsed = pluggyTransactionSchema.safeParse(raw);
+          if (!parsed.success) {
+            const transactionId = typeof raw === 'object' && raw !== null && 'id' in raw && typeof raw.id === 'string' ? raw.id : 'unknown';
+            console.warn('Skipping invalid Pluggy transaction', { transactionId, reason: parsed.error.message });
+            continue;
           }
-          transactions.push(mapTransaction(normalized, account, itemId, rules, raw));
+          try {
+            const transaction = parsed.data;
+            const normalized = transaction.currencyCode === 'USD'
+              ? { ...transaction, amount: await this.exchangeRate.usdToBrl(transaction.amount, transaction.date), currencyCode: 'BRL' }
+              : transaction;
+            transactions.push(mapTransaction(normalized, account, itemId, rules, raw));
+          } catch (error) {
+            console.warn('Skipping invalid Pluggy transaction', {
+              transactionId: parsed.data.id,
+              reason: error instanceof Error ? error.message : String(error)
+            });
+          }
         }
         await this.repository.upsert(transactions);
         total += transactions.length;

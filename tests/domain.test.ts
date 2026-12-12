@@ -1,7 +1,10 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { categorize } from '../src/services/categorization';
 import { mapTransaction, saoPauloTime, toCents } from '../src/mappers/transaction';
-import { Rule } from '../src/types/domain';
+import { SyncService } from '../src/services/sync';
+import { PluggyClient } from '../src/services/pluggy';
+import { FinanceRepository } from '../src/repositories/finance';
+import { Rule, Transaction } from '../src/types/domain';
 
 describe('categorização', () => {
   const transaction = { descricao: 'Compra FARMACIA central', estabelecimento: null, origem: 'conta_corrente' as const, tipo: 'debito' as const };
@@ -42,5 +45,34 @@ describe('normalização', () => {
   it('mapeia cartão e parcelas', () => {
     const mapped = mapTransaction({ id: 'tx', accountId: 'account', date: '2026-12-09T15:34:00Z', description: 'Loja', amount: -129.90, currencyCode: 'BRL', type: 'DEBIT', category: 'Shopping', creditCardMetadata: { installmentNumber: 3, totalInstallments: 12 } }, { id: 'account', type: 'CREDIT', subtype: 'CREDIT_CARD' }, 'item', []);
     expect(mapped).toMatchObject({ id: 'pluggy-tx-tx', valor_centavos: 12990, origem: 'cartao_credito', forma_pagamento: 'cartao', categoria: 'Compras', parcela_atual: 3, parcela_total: 12 });
+  });
+});
+
+describe('sincronização', () => {
+  it('ignora e registra transações inválidas sem interromper as válidas da página', async () => {
+    const raw = (id: string, description: string, currencyCode = 'BRL') => ({
+      id, accountId: 'account', date: '2026-12-09T15:34:00Z', description, amount: 12.34, currencyCode, type: 'DEBIT'
+    });
+    const records = [raw('first', 'Loja A'), raw('invalid-schema', ''), raw('invalid-currency', 'Loja B', 'EUR'), raw('last', 'Loja C')];
+    const pluggy = {
+      assertItem: vi.fn(async () => undefined),
+      accounts: vi.fn(async () => [{ id: 'account', type: 'BANK' }]),
+      transactions: async function* () { yield records; }
+    } as unknown as PluggyClient;
+    const upsert = vi.fn(async (_transactions: Transaction[]) => undefined);
+    const repository = { rules: vi.fn(async () => []), upsert } as unknown as FinanceRepository;
+    const warning = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+
+    const total = await new SyncService(pluggy, repository).syncItem('item');
+
+    expect(total).toBe(2);
+    expect(upsert).toHaveBeenCalledOnce();
+    expect(upsert.mock.calls[0]?.[0].map((transaction) => transaction.external_id)).toEqual(['first', 'last']);
+    expect(warning).toHaveBeenCalledTimes(2);
+    expect(warning.mock.calls.map((call) => call[1])).toEqual([
+      expect.objectContaining({ transactionId: 'invalid-schema', reason: expect.any(String) }),
+      expect.objectContaining({ transactionId: 'invalid-currency', reason: 'Unsupported transaction currency: EUR' })
+    ]);
+    warning.mockRestore();
   });
 });

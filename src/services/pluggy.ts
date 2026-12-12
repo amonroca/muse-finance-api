@@ -1,10 +1,10 @@
 import { z } from 'zod';
 import { requiredEnv } from '../config/env';
-import { accountSchema, Account, pluggyTransactionSchema, PluggyTransaction } from '../mappers/transaction';
+import { accountSchema, Account } from '../mappers/transaction';
 
 const baseUrl = 'https://api.pluggy.ai';
 const pageSchema = z.object({ results: z.array(accountSchema), totalPages: z.number().int().nonnegative() });
-const transactionPageSchema = z.object({ results: z.array(pluggyTransactionSchema), next: z.string().nullable() });
+const transactionPageSchema = z.object({ results: z.array(z.unknown()), next: z.string().nullable() });
 const itemStatusSchema = z.object({
   id: z.string(),
   status: z.string(),
@@ -86,7 +86,7 @@ export class PluggyClient {
     } while (page <= totalPages);
     return accounts;
   }
-  async *transactions(accountId: string, dateFrom?: string): AsyncGenerator<PluggyTransaction[]> {
+  async *transactions(accountId: string, dateFrom?: string): AsyncGenerator<unknown[]> {
     const params = new URLSearchParams({ accountId });
     if (dateFrom) params.set('dateFrom', dateFrom);
     let query: string | null = `?${params.toString()}`;

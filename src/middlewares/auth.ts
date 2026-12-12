@@ -15,7 +15,11 @@ export const museAuth: RequestHandler = (request, response, next) => {
 };
 export const webhookAuth: RequestHandler = (request, response, next) => {
   const secret = process.env.PLUGGY_WEBHOOK_SECRET;
-  if (secret && !secureEquals(request.header('X-Webhook-Secret') ?? '', secret)) {
+  if (!secret) {
+    response.status(503).json({ error: 'Service Unavailable' });
+    return;
+  }
+  if (!secureEquals(request.header('X-Webhook-Secret') ?? '', secret)) {
     response.status(401).json({ error: 'Unauthorized' });
     return;
   }
