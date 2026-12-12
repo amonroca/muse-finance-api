@@ -1,5 +1,6 @@
 import { supabase } from '../db/supabase';
 import { Category, CnpjCacheEntry, MemoryEntry, Rule, Transaction } from '../types/domain';
+import { OAuthTokenRecord } from '../services/oauth';
 
 export interface PageQuery { since: string | null; cursorTime: string | null; cursorId: string | null; limit: number }
 export class FinanceRepository {
@@ -74,6 +75,24 @@ export class FinanceRepository {
   }
   async updateCategory(id: string, categoria: Category): Promise<void> {
     const { error } = await supabase().from('transactions').update({ categoria }).eq('id', id);
+    if (error) throw error;
+  }
+
+  // Tokens OAuth2 opacos (issue #6, sql/004): só o hash é persistido.
+  async saveOAuthToken(record: OAuthTokenRecord): Promise<void> {
+    const { error } = await supabase().from('oauth_access_tokens').insert(record);
+    if (error) throw error;
+  }
+  async findOAuthToken(tokenHash: string): Promise<OAuthTokenRecord | null> {
+    const { data, error } = await supabase().from('oauth_access_tokens')
+      .select('token_hash, client_id, scopes, expires_at, revoked_at')
+      .eq('token_hash', tokenHash)
+      .maybeSingle();
+    if (error) throw error;
+    return data as OAuthTokenRecord | null;
+  }
+  async deleteExpiredOAuthTokens(nowIso: string): Promise<void> {
+    const { error } = await supabase().from('oauth_access_tokens').delete().lt('expires_at', nowIso);
     if (error) throw error;
   }
 }

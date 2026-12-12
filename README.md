@@ -1,6 +1,6 @@
 # Muse Finance API
 
-Backend REST para integrar itens Pluggy ao Muse, com PostgreSQL no Supabase e execução local ou na Vercel. Esta implementação é para uma única instalação do Muse: um token dá acesso a todos os itens sincronizados. Não há isolamento entre usuários ou tenants.
+Backend REST para integrar itens Pluggy ao Muse, com PostgreSQL no Supabase e execução local ou na Vercel. Esta implementação é para uma única instalação do Muse: um único cliente OAuth2 acessa todos os itens sincronizados. Não há isolamento entre usuários ou tenants.
 
 ## Estrutura
 
@@ -20,6 +20,7 @@ src/types/                   tipos do domínio
 sql/001_init.sql             tabelas, índices, trigger e função de paginação
 sql/002_expand_categories.sql categorias expandidas
 sql/003_counterparty_categorization.sql memória de contraparte e cache de CNPJ (issue #9)
+sql/004_oauth_tokens.sql      access tokens OAuth2 opacos, só hash (issue #6)
 tests/                       testes automatizados
 ```
 
@@ -42,7 +43,7 @@ Gere uma credencial Muse aleatória:
 node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
 ```
 
-Defina o resultado como `MUSE_API_TOKEN` em `.env` e nas variáveis do projeto Vercel. Opcionalmente configure `PLUGGY_CONNECTOR_ID` com o ID real do conector MeuPluggy para rejeitar itens de outros conectores; sem essa variável, qualquer item acessível pelas credenciais Pluggy pode ser sincronizado. Configure também `PLUGGY_WEBHOOK_SECRET` conforme descrito abaixo.
+Defina o resultado como `MUSE_API_TOKEN` em `.env` e nas variáveis do projeto Vercel. Esse token fixo é só o caminho de transição: a autenticação definitiva é o OAuth2 descrito em [Autenticação: OAuth2](#autenticação-oauth2-issue-6), com `OAUTH_CLIENT_ID`/`OAUTH_CLIENT_SECRET_HASH`. Opcionalmente configure `PLUGGY_CONNECTOR_ID` com o ID real do conector MeuPluggy para rejeitar itens de outros conectores; sem essa variável, qualquer item acessível pelas credenciais Pluggy pode ser sincronizado. Configure também `PLUGGY_WEBHOOK_SECRET` conforme descrito abaixo.
 
 ```sh
 npm install
@@ -55,11 +56,56 @@ O servidor local escuta em `http://localhost:3000`, ou na porta `PORT`. Para pro
 
 Importe o repositório, selecione Node.js 22.x nas configurações do projeto e adicione as variáveis de `.env.example` no ambiente apropriado, sem enviar segredos ao repositório. Publique o projeto. A Vercel encaminha as rotas à função Express em [api/index.ts](api/index.ts); o servidor local não é iniciado na função serverless. O limite de duração configurado é 60 segundos e depende do plano e das configurações da Vercel.
 
-## Credencial Muse
+## Autenticação: OAuth2 (issue #6)
 
-Envie `Authorization: Bearer <MUSE_API_TOKEN>` em **cada** requisição a `/transacoes` e `/sync/item/:itemId`. Ausência ou credencial incorreta retorna `401`. A comparação usa hashes de tamanho fixo e `timingSafeEqual`.
+As rotas do Muse usam OAuth2 *client credentials*: o cliente troca `client_id` + `client_secret` por um `access_token` opaco válido por **30 minutos** e usa esse token como Bearer. Só o hash SHA-256 do token é guardado no Supabase (`oauth_access_tokens`, migração `sql/004`); o valor cru existe apenas na resposta da emissão e no cliente. Token expirado ou revogado (`revoked_at` preenchido) retorna `401`; token válido sem o escopo da rota retorna `403`.
 
-Para rotacionar sem interromper os clientes: configure `MUSE_API_TOKEN_PREVIOUS` com o token atual e `MUSE_API_TOKEN` com o novo; faça um novo deploy, atualize o Muse para enviar o novo token, confirme a migração e remova o token anterior com outro deploy. Durante essa janela ambos continuam válidos. Mantenha tokens fora dos logs.
+Escopos:
+
+| Escopo | Rota |
+| --- | --- |
+| `transacoes:ler` | `GET /transacoes` |
+| `sync:executar` | `POST /sync/item/:itemId` |
+| `revisao:ler` | `GET /revisao/categorias` |
+| `revisao:confirmar` | `POST /revisao/categorias/confirmar` |
+
+Sem `scope` no pedido, o token nasce com todos; pedir um subconjunto limita o token, e escopo desconhecido retorna `400 invalid_scope`. O webhook da Pluggy (`PLUGGY_WEBHOOK_SECRET`) e a reconciliação agendada (`CRON_SECRET`) têm autenticação própria e não usam OAuth2.
+
+### Configuração
+
+1. No SQL Editor do Supabase, execute [sql/004_oauth_tokens.sql](sql/004_oauth_tokens.sql) uma única vez. Sem a tabela, emissão e validação OAuth2 falham fechadas (`503`/`401`), sem afetar o token fixo da transição.
+2. Gere o `client_secret` e o hash dele:
+
+```sh
+node -e "const c=require('crypto');const s=c.randomBytes(32).toString('hex');console.log('secret:',s);console.log('hash:',c.createHash('sha256').update(s).digest('hex'))"
+```
+
+3. Na Vercel (e no `.env` local), configure `OAUTH_CLIENT_ID` (um identificador qualquer, ex.: `muse`) e `OAUTH_CLIENT_SECRET_HASH` com o hash gerado — o servidor nunca precisa do secret em texto puro. Guarde o secret apenas no cliente (cofre do Muse). Sem essas variáveis, `POST /oauth/token` responde `503` e nenhum token é emitido.
+
+Troca de token (corpo `application/x-www-form-urlencoded`, padrão OAuth2; JSON e `Authorization: Basic` também são aceitos):
+
+```sh
+curl -X POST "https://SEU-DOMINIO/oauth/token" \
+  -d grant_type=client_credentials \
+  -d client_id=muse \
+  -d client_secret=SEU_SECRET \
+  -d scope=transacoes:ler
+# {"access_token":"mfa_...","token_type":"Bearer","expires_in":1800,"scope":"transacoes:ler"}
+
+curl "https://SEU-DOMINIO/transacoes?limite=100" -H "Authorization: Bearer mfa_..."
+```
+
+Erros do endpoint de token seguem o formato OAuth2 (`error`/`error_description`): `invalid_client`, `invalid_scope`, `unsupported_grant_type`, `invalid_request`. Tentativas com credencial errada são limitadas por IP (10 falhas em 5 minutos → `429` com `Retry-After`; o contador é em memória por instância serverless, proteção contra força bruta casual). Tokens expirados são apagados oportunisticamente a cada nova emissão. Para revogar tudo na hora: `update public.oauth_access_tokens set revoked_at = now() where revoked_at is null and expires_at > now();`.
+
+Trocar o `client_secret` é manual: gere outro, atualize `OAUTH_CLIENT_SECRET_HASH` na Vercel, faça redeploy e atualize o cliente. Tokens já emitidos continuam válidos até expirar (no máximo 30 minutos), salvo revogação no banco.
+
+### Migração do token fixo (sem downtime)
+
+Durante a transição, as rotas aceitam **tanto** o token fixo (`MUSE_API_TOKEN`/`MUSE_API_TOKEN_PREVIOUS`, com todos os escopos) **quanto** tokens OAuth2. Ordem sugerida:
+
+1. Aplique a migração `004` e configure `OAUTH_CLIENT_ID`/`OAUTH_CLIENT_SECRET_HASH` na Vercel (redeploy). O token fixo continua funcionando.
+2. Atualize o cliente (Muse) para trocar as credenciais por token em `POST /oauth/token` e renovar antes dos 30 minutos, pedindo só os escopos de que precisa (o polling, por exemplo, só `transacoes:ler`).
+3. Confirme que o fluxo segue normal só com OAuth2 e, então, **remova `MUSE_API_TOKEN` e `MUSE_API_TOKEN_PREVIOUS`** da Vercel e faça redeploy. A partir daí a API fica só-OAuth2: o token fixo antigo passa a receber `401`.
 
 ## Pluggy e webhooks
 

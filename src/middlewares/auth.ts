@@ -1,18 +1,67 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { RequestHandler } from 'express';
+import { OAuthScope, OAuthService } from '../services/oauth';
 
 export function secureEquals(left: string, right: string): boolean {
   return timingSafeEqual(createHash('sha256').update(left).digest(), createHash('sha256').update(right).digest());
 }
-export const museAuth: RequestHandler = (request, response, next) => {
-  const match = /^Bearer\s+(\S+)$/i.exec(request.header('Authorization') ?? '');
-  const tokens = [process.env.MUSE_API_TOKEN, process.env.MUSE_API_TOKEN_PREVIOUS].filter((token): token is string => !!token);
-  if (!match?.[1] || !tokens.some((token) => secureEquals(match[1]!, token))) {
-    response.status(401).json({ error: 'Unauthorized' });
-    return;
-  }
-  next();
-};
+
+/**
+ * Autenticação das rotas do Muse com escopo OAuth2 (issue #6).
+ *
+ * Durante a migração sem downtime, aceita duas credenciais:
+ * - o token fixo atual (MUSE_API_TOKEN / MUSE_API_TOKEN_PREVIOUS), com
+ *   todos os escopos — removendo as variáveis da Vercel, ele deixa de
+ *   funcionar e a API fica só-OAuth2;
+ * - um access_token OAuth2 emitido em POST /oauth/token, válido por
+ *   30 minutos e limitado aos escopos concedidos na emissão.
+ *
+ * Token ausente/inválido/expirado/revogado → 401; token válido sem o
+ * escopo da rota → 403. Falha ao consultar os tokens (ex.: migração 004
+ * ainda não aplicada) falha fechada com 401, sem afetar o token fixo,
+ * que é verificado antes.
+ */
+export function requireScope(scope: OAuthScope, oauth: OAuthService): RequestHandler {
+  return async (request, response, next) => {
+    const match = /^Bearer\s+(\S+)$/i.exec(request.header('Authorization') ?? '');
+    const presented = match?.[1];
+    if (!presented) {
+      response.set('WWW-Authenticate', 'Bearer realm="muse-finance-api"');
+      response.status(401).json({ error: 'Unauthorized' });
+      return;
+    }
+    const fixedTokens = [process.env.MUSE_API_TOKEN, process.env.MUSE_API_TOKEN_PREVIOUS]
+      .filter((token): token is string => !!token);
+    if (fixedTokens.some((token) => secureEquals(presented, token))) {
+      next();
+      return;
+    }
+    // Tokens emitidos têm prefixo mfa_; qualquer outra coisa nem consulta o banco.
+    if (!presented.startsWith('mfa_')) {
+      response.set('WWW-Authenticate', 'Bearer realm="muse-finance-api", error="invalid_token"');
+      response.status(401).json({ error: 'Unauthorized' });
+      return;
+    }
+    let scopes: OAuthScope[] | null;
+    try {
+      scopes = await oauth.validateToken(presented);
+    } catch (error) {
+      console.error('Falha ao validar token OAuth2 (migração 004 aplicada?)', error instanceof Error ? error.message : 'erro desconhecido');
+      scopes = null;
+    }
+    if (!scopes) {
+      response.set('WWW-Authenticate', 'Bearer realm="muse-finance-api", error="invalid_token"');
+      response.status(401).json({ error: 'Unauthorized' });
+      return;
+    }
+    if (!scopes.includes(scope)) {
+      response.set('WWW-Authenticate', `Bearer realm="muse-finance-api", error="insufficient_scope", scope="${scope}"`);
+      response.status(403).json({ error: 'Forbidden', error_description: `Escopo necessário: ${scope}` });
+      return;
+    }
+    next();
+  };
+}
 export const webhookAuth: RequestHandler = (request, response, next) => {
   const secret = process.env.PLUGGY_WEBHOOK_SECRET;
   if (!secret) {
