@@ -1,0 +1,83 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import request from 'supertest';
+import { createApp } from '../src/app';
+import { FinanceController } from '../src/controllers/finance';
+import { FinanceRepository } from '../src/repositories/finance';
+import { ItemHealthService } from '../src/services/item-health';
+import { SyncService } from '../src/services/sync';
+
+const itemId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+const repository = {
+  log: vi.fn(async () => 1),
+  logStatus: vi.fn(async () => undefined)
+};
+const sync = { syncItem: vi.fn(async (_itemId: string) => 0) };
+const app = createApp(new FinanceController(repository as unknown as FinanceRepository, sync as unknown as SyncService));
+
+beforeEach(() => {
+  vi.stubEnv('PLUGGY_WEBHOOK_SECRET', 'segredo-teste');
+  vi.stubEnv('PLUGGY_CLIENT_ID', 'cliente-teste');
+  vi.clearAllMocks();
+  vi.spyOn(ItemHealthService.prototype, 'record').mockResolvedValue(undefined);
+});
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllEnvs();
+});
+
+function enviar(payload: object) {
+  return request(app).post('/webhooks/pluggy').set('X-Webhook-Secret', 'segredo-teste').send(payload);
+}
+
+describe('processamento de webhook Pluggy', () => {
+  it('rejeita payload inválido e cliente diferente sem processar', async () => {
+    expect((await enviar({ event: 'item/updated', itemId: 'inválido' })).status).toBe(400);
+    expect((await enviar({ event: 'item/updated', itemId, clientId: 'outro' })).status).toBe(403);
+    expect(repository.log).not.toHaveBeenCalled();
+    expect(sync.syncItem).not.toHaveBeenCalled();
+  });
+
+  it('sincroniza eventos relevantes e registra sucesso', async () => {
+    const payload = { event: 'transactions/created', itemId, clientId: 'cliente-teste', status: 'UPDATED' };
+    const response = await enviar(payload);
+    expect(response.status).toBe(200);
+    expect(response.body).toEqual({ ok: true });
+    expect(repository.log).toHaveBeenCalledWith(payload.event, itemId, payload);
+    expect(sync.syncItem).toHaveBeenCalledWith(itemId);
+    expect(ItemHealthService.prototype.record).toHaveBeenCalledWith({
+      itemId, status: 'ok', detalhe: null, pluggyStatus: 'UPDATED', sincronizou: true, fonte: 'webhook'
+    });
+    expect(repository.logStatus).toHaveBeenCalledWith(1, 'completed');
+  });
+
+  it('registra falha do sync sem expor detalhes na resposta', async () => {
+    sync.syncItem.mockRejectedValueOnce(new Error('detalhe privado'));
+    const response = await enviar({ event: 'item/updated', itemId });
+    expect(response.status).toBe(500);
+    expect(JSON.stringify(response.body)).not.toContain('detalhe privado');
+    expect(ItemHealthService.prototype.record).toHaveBeenCalledWith({
+      itemId, status: 'error', detalhe: 'detalhe privado', pluggyStatus: null, fonte: 'webhook'
+    });
+    expect(repository.logStatus).toHaveBeenCalledWith(1, 'failed');
+  });
+
+  it('registra e ignora evento desconhecido sem sincronizar ou alterar saúde', async () => {
+    expect((await enviar({ event: 'evento/desconhecido', itemId })).status).toBe(200);
+    expect(repository.logStatus).toHaveBeenCalledWith(1, 'ignored');
+    expect(sync.syncItem).not.toHaveBeenCalled();
+    expect(ItemHealthService.prototype.record).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['INVALID_CREDENTIALS', 'needs_attention'],
+    ['OTHER_ERROR', 'error']
+  ])('registra evento de erro %s como %s', async (code, status) => {
+    expect((await enviar({ event: 'item/error', itemId, error: { code, message: 'falha' } })).status).toBe(200);
+    expect(ItemHealthService.prototype.record).toHaveBeenCalledWith({
+      itemId, status, detalhe: `${code}: falha`, pluggyStatus: null, fonte: 'webhook'
+    });
+    expect(repository.logStatus).toHaveBeenCalledWith(1, 'completed');
+    expect(sync.syncItem).not.toHaveBeenCalled();
+  });
+});
