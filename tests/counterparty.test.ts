@@ -40,7 +40,7 @@ describe('extractCounterparty', () => {
     });
     expect(counterparty).toEqual({
       document: '33000167000101', documentKind: 'cnpj',
-      displayName: 'Escola Exemplo', merchantKey: null
+      displayName: 'Escola Exemplo', merchantName: null, merchantKey: null
     });
   });
   it('extrai estabelecimento das compras e tolera payload estranho', () => {
@@ -48,7 +48,7 @@ describe('extractCounterparty', () => {
       .toMatchObject({ document: null, merchantKey: 'MERCADO BOM PRECO' });
     expect(extractCounterparty({ merchant: 'escalar' }).merchantKey).toBeNull();
     expect(extractCounterparty(null)).toEqual({
-      document: null, documentKind: null, displayName: null, merchantKey: null
+      document: null, documentKind: null, displayName: null, merchantName: null, merchantKey: null
     });
   });
 });

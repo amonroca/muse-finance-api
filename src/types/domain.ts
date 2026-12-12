@@ -6,6 +6,15 @@ export const categories = [
 export type Category = typeof categories[number];
 export type Origin = 'conta_corrente' | 'cartao_credito';
 export type TransactionType = 'debito' | 'credito';
+/**
+ * Forma de pagamento exposta ao cliente (issue #10). Os valores
+ * detalhados (`boleto`, `ted`, `tarifa`, `saque`, `convenio`) só
+ * aparecem em débitos de conta corrente; `debito` é compra no débito
+ * e fallback, `cartao` é compra de cartão de crédito (pela origem).
+ */
+export type PaymentMethod =
+  | 'pix' | 'debito' | 'dinheiro' | 'cartao'
+  | 'boleto' | 'ted' | 'tarifa' | 'saque' | 'convenio';
 export interface Rule {
   id: number;
   priority: number;
@@ -25,7 +34,7 @@ export interface Transaction {
   estabelecimento: string | null;
   valor_centavos: number;
   origem: Origin;
-  forma_pagamento: 'pix' | 'debito' | 'dinheiro' | 'cartao';
+  forma_pagamento: PaymentMethod;
   categoria: Category;
   tipo: TransactionType;
   parcela_atual: number | null;

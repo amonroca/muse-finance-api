@@ -76,8 +76,17 @@ export class LayeredCategorizer {
     pluggyCategories: (string | null | undefined)[]
   ): Promise<LayeredResult> {
     const contraparte = extractCounterparty(rawPayload);
+    // Issue #10: a coluna estabelecimento pode trazer o nome do
+    // recebedor, mas a categorização não pode mudar por isso — o
+    // fallback enxerga só merchant.name, como antes. Sem payload
+    // (expurgado pela retenção), vale o estabelecimento já gravado.
+    const estabelecimentoFallback = rawPayload !== null && typeof rawPayload === 'object'
+      ? contraparte.merchantName
+      : transaction.estabelecimento;
     const fallback = (): LayeredResult => ({
-      categoria: categorize(transaction, rules, pluggyCategories),
+      categoria: categorize(
+        { ...transaction, estabelecimento: estabelecimentoFallback }, rules, pluggyCategories
+      ),
       camada: 'fallback',
       contraparte
     });

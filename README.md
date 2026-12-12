@@ -22,6 +22,7 @@ sql/002_expand_categories.sql categorias expandidas
 sql/003_counterparty_categorization.sql memória de contraparte e cache de CNPJ (issue #9)
 sql/004_oauth_tokens.sql      access tokens OAuth2 opacos, só hash (issue #6)
 sql/009_transaction_tombstones.sql tombstone de exclusões e feed (issue #11)
+sql/010_forma_pagamento_detalhada.sql forma_pagamento detalhada (issue #10)
 tests/                       testes automatizados
 ```
 
@@ -167,6 +168,30 @@ curl "https://SEU-DOMINIO/transacoes/excluidas?desde=2026-12-12T00%3A00%3A00-03%
 Semântica do feed: `desde` é **inclusivo** sobre o instante do evento mais recente de cada transação (o maior entre `excluida_em` e `restaurada_em`); sem `desde`, retorna desde o início. A ordem é por esse instante e pelo `id`; `limite` vai de 1 a 500, padrão 100. O cliente avança o watermark para o maior instante retornado e repete a chamada inclusiva, deduplicando por `id` — o mesmo padrão de `desde` em `GET /transacoes`. Linha com `excluida_em` preenchido é exclusão vigente; linha só com `restaurada_em` é reaparição. Os campos de snapshot (`data_hora`, `descricao`, `valor_centavos`, `tipo`) ajudam o cliente a casar lançamentos legados. O tombstone é guardado indefinidamente (é pequeno; o `raw_payload` continua expurgado em 90 dias pela retenção), para um cliente offline não perder a deleção.
 
 Nesta fase, só a API muda: a remoção do lançamento já importado no Controle de Gastos (coluna `external_id` no app e watermark de exclusões no poller) vem nas fases seguintes da issue #11. Até lá, uma transação excluída some de `GET /transacoes` e aparece no feed, mas o lançamento antigo continua no app.
+
+## Forma de pagamento e estabelecimento (issue #10)
+
+`GET /transacoes` mantém formato, ordem e cursor; só os valores de `forma_pagamento` e `estabelecimento` ficaram mais fiéis ao payload da Pluggy. Antes, tudo que não era Pix ou dinheiro virava `debito` e o estabelecimento vinha só de `merchant.name` (nulo em quase todo Pix e boleto).
+
+Valores de `forma_pagamento`, derivados de `operationType`/`paymentMethod` com match exato ou prefixo controlado (nada de substring: `CASHBACK` não é dinheiro):
+
+| Valor | Quando |
+| --- | --- |
+| `cartao` | compra de cartão de crédito, pela origem da conta |
+| `pix` | `PIX` |
+| `dinheiro` | `CASH` exato |
+| `boleto` | débito `BOLETO` |
+| `ted` | débito `TED` ou `DOC` |
+| `tarifa` | débito `TARIFA` ou `TARIFA_*` |
+| `saque` | débito `SAQUE` |
+| `convenio` | débito `CONVENIO_ARRECADACAO` (arrecadação/débito automático de contas) |
+| `debito` | compra no débito e fallback (`PAGAMENTO`, `OUTROS`, `OPERACAO_CREDITO` etc.) |
+
+Os valores detalhados (`boleto`, `ted`, `tarifa`, `saque`, `convenio`) só aparecem em **débito** de conta corrente. Crédito mantém o comportamento anterior (`pix`, `dinheiro` ou fallback `debito`), sem valor novo inventado para entrada de dinheiro.
+
+`estabelecimento` é `merchant.name` quando existe; sem ele, em débito, é o nome do recebedor (`paymentData.receiver.name`, com trim e teto de 120 caracteres) — é o que identifica Pix, boleto, TED e convênio. Em crédito fica nulo, porque o recebedor é o próprio usuário. Só o nome é gravado, nunca documento (CPF/CNPJ). Preencher o estabelecimento **não muda a categorização**: as camadas por documento/CNAE/memória e o fallback continuam enxergando só `merchant.name`, e o nome do recebedor não vira chave de memória.
+
+**Ordem de ativação:** primeiro o cliente (Controle de Gastos e regras de importação) conhecendo os valores novos, depois a migração [sql/010_forma_pagamento_detalhada.sql](sql/010_forma_pagamento_detalhada.sql) no SQL Editor do Supabase, e só então o merge/deploy da API (o deploy da Vercel é automático). Se a API subir antes da migração, o sync não quebra: o upsert detecta a rejeição do check antigo, regrava o lote com as formas detalhadas como `debito` e registra um warning; quando a migração rodar, o próximo sync corrige os valores. A migração é idempotente e pode ser executada novamente. Transações antigas são corrigidas conforme voltam a passar pelo sync (janelas de webhook/reconciliação); a reclassificação do histórico completo a partir do `raw_payload` é uma fase separada.
 
 ## Reconciliação agendada
 

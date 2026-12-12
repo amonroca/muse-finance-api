@@ -17,6 +17,8 @@ export interface Counterparty {
   documentKind: DocumentKind | null;
   /** Nome do recebedor ou do estabelecimento, como veio no payload. */
   displayName: string | null;
+  /** merchant.name como veio no payload (sem o recebedor, issue #10). */
+  merchantName: string | null;
   /** merchant.name normalizado (chave da memória por estabelecimento). */
   merchantKey: string | null;
 }
@@ -127,6 +129,7 @@ export function extractCounterparty(rawPayload: unknown): Counterparty {
     document: document?.document ?? null,
     documentKind: document?.kind ?? null,
     displayName: receiverName ?? merchantName,
+    merchantName,
     merchantKey: normalizeMerchantName(merchantName)
   };
 }
