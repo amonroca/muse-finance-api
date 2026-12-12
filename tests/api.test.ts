@@ -22,6 +22,19 @@ beforeEach(() => { process.env.MUSE_API_TOKEN = 'secret'; delete process.env.MUS
 afterEach(() => { delete process.env.MUSE_API_TOKEN; delete process.env.MUSE_API_TOKEN_PREVIOUS; delete process.env.PLUGGY_WEBHOOK_SECRET; });
 
 describe('API Muse', () => {
+  it('retorna métricas do sync manual sem contar duplicadas e ignoradas como processadas', async () => {
+    vi.mocked(sync.syncItem).mockImplementationOnce(async (_item, _date, metrics) => {
+      Object.assign(metrics!, { inseridas: 2, atualizadas: 1, ignoradas: 3, duplicadas: 4 });
+      return 10;
+    });
+    const response = await request(app).post('/sync/item/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa')
+      .set('Authorization', ['Bearer', process.env.MUSE_API_TOKEN].join(' '));
+    expect(response.status).toBe(200);
+    expect(response.body).toEqual({
+      item_id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', transacoes_processadas: 3,
+      transacoes_inseridas: 2, transacoes_atualizadas: 1, transacoes_ignoradas: 3, transacoes_duplicadas: 4
+    });
+  });
   it('padroniza erros de autenticação, entrada, rota, webhook e servidor', async () => {
     const unauthorized = await request(app).get('/transacoes');
     expect(unauthorized.status).toBe(401);

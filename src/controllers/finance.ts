@@ -120,9 +120,14 @@ export class FinanceController {
     try {
       const itemId = z.string().uuid().parse(request.params.itemId);
       try {
-        const total = await this.sync.syncItem(itemId);
+        const metrics = { inseridas: 0, atualizadas: 0, ignoradas: 0, duplicadas: 0 };
+        await this.sync.syncItem(itemId, undefined, metrics);
         await this.health.record({ itemId, status: 'ok', detalhe: null, sincronizou: true, fonte: 'sync_manual' });
-        response.json({ item_id: itemId, transacoes_processadas: total });
+        response.json({
+          item_id: itemId, transacoes_processadas: metrics.inseridas + metrics.atualizadas,
+          transacoes_inseridas: metrics.inseridas, transacoes_atualizadas: metrics.atualizadas,
+          transacoes_ignoradas: metrics.ignoradas, transacoes_duplicadas: metrics.duplicadas
+        });
       } catch (error) {
         await this.health.record({
           itemId, status: 'error', fonte: 'sync_manual',
