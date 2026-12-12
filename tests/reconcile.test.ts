@@ -16,7 +16,8 @@ function fakePluggy(overrides: Partial<PluggyClient>): PluggyClient {
 function fakeSync(impl: (itemId: string) => Promise<number>): SyncService {
   return { syncItem: vi.fn(impl) } as unknown as SyncService;
 }
-const instant = { sleep: async () => undefined, pollIntervalMs: 1 };
+// Relógio fixo: a janela de 90 dias a partir de 2026-12-12 começa em 2026-09-13.
+const instant = { sleep: async () => undefined, pollIntervalMs: 1, now: () => Date.parse('2026-12-12T15:00:00Z') };
 
 describe('ReconcileService', () => {
   it('pede atualização, aguarda UPDATING terminar e sincroniza', async () => {
@@ -29,7 +30,7 @@ describe('ReconcileService', () => {
     const [result] = await new ReconcileService(pluggy, sync, instant).reconcile([ITEM]);
     expect(result).toMatchObject({ item_id: ITEM, outcome: 'updated', status: 'UPDATED', transacoes_processadas: 7, error: null });
     expect(result?.contas_ignoradas).toEqual({ quantidade: 0, contas: [] });
-    expect(sync.syncItem).toHaveBeenCalledWith(ITEM, undefined, undefined, []);
+    expect(sync.syncItem).toHaveBeenCalledWith(ITEM, '2026-09-13', undefined, []);
   });
 
   it('409 (intervalo mínimo) não é falha: sincroniza o que já foi coletado', async () => {
@@ -76,7 +77,7 @@ describe('ReconcileService', () => {
     const sync = fakeSync(async () => 5);
     const [result] = await new ReconcileService(pluggy, sync, instant).reconcile([ITEM]);
     expect(result).toMatchObject({ outcome: 'managed_externally', status: 'UPDATED', transacoes_processadas: 5, error: null });
-    expect(sync.syncItem).toHaveBeenCalledWith(ITEM, undefined, undefined, []);
+    expect(sync.syncItem).toHaveBeenCalledWith(ITEM, '2026-09-13', undefined, []);
   });
 
   it('inclui contas ignoradas no resultado por item', async () => {
