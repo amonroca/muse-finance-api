@@ -1,5 +1,5 @@
 import { supabase } from '../db/supabase';
-import { Category, CnpjCacheEntry, MemoryEntry, Rule, Transaction } from '../types/domain';
+import { Category, CnpjCacheEntry, DeletedTransaction, MemoryEntry, Rule, Transaction } from '../types/domain';
 import { OAuthTokenRecord } from '../services/oauth';
 import { ItemHealthRecord } from '../services/item-health';
 
@@ -31,6 +31,55 @@ export class FinanceRepository {
     });
     if (error) throw error;
     return data as Transaction[];
+  }
+
+  // Tombstone de exclusões na Pluggy (issue #11, sql/009).
+  /**
+   * Marca como excluídas as transações do item com os external_id dados.
+   * Idempotente: id desconhecido ou já excluído é no-op (o filtro
+   * excluida_em is null preserva o instante da primeira exclusão).
+   * Retorna quantas linhas foram marcadas agora.
+   */
+  async markDeleted(itemId: string, externalIds: string[], fonte: 'webhook' | 'manual', agoraIso: string): Promise<number> {
+    let marcadas = 0;
+    for (let index = 0; index < externalIds.length; index += 500) {
+      const { data, error } = await supabase().from('transactions')
+        .update({ excluida_em: agoraIso, exclusao_fonte: fonte })
+        .eq('item_id', itemId)
+        .in('external_id', externalIds.slice(index, index + 500))
+        .is('excluida_em', null)
+        .select('id');
+      if (error) throw error;
+      marcadas += data.length;
+    }
+    return marcadas;
+  }
+  /**
+   * Reaparição no sync: limpa o tombstone das transações (ids internos
+   * pluggy-tx-*) que voltaram a existir na Pluggy e grava restaurada_em.
+   * Só toca linhas excluídas, para não gerar restauração a cada sync.
+   * Retorna quantas foram restauradas agora.
+   */
+  async restoreTransactions(ids: string[], agoraIso: string): Promise<number> {
+    let restauradas = 0;
+    for (let index = 0; index < ids.length; index += 500) {
+      const { data, error } = await supabase().from('transactions')
+        .update({ excluida_em: null, exclusao_fonte: null, restaurada_em: agoraIso })
+        .in('id', ids.slice(index, index + 500))
+        .not('excluida_em', 'is', null)
+        .select('id');
+      if (error) throw error;
+      restauradas += data.length;
+    }
+    return restauradas;
+  }
+  /** Feed de exclusões/restaurações desde o instante pedido (watermark). */
+  async listDeleted(desde: string | null, limite: number): Promise<DeletedTransaction[]> {
+    const { data, error } = await supabase().rpc('list_muse_excluidas', {
+      p_desde: desde, p_limit: limite
+    });
+    if (error) throw error;
+    return data as DeletedTransaction[];
   }
   async log(eventType: string, itemId: string | null, payload: unknown): Promise<number> {
     const { data, error } = await supabase().from('webhook_events').insert({ event_type: eventType, item_id: itemId, payload, status: 'processing' }).select('id').single();
@@ -72,7 +121,9 @@ export class FinanceRepository {
       .order('data_hora', { ascending: false }).order('id', { ascending: false })
       .limit(limit);
     if (error) throw error;
-    return data as Transaction[];
+    // Excluídas (issue #11) fora da fila. Filtro em memória: sem a
+    // migração 009 a coluna não existe e o campo vem undefined.
+    return (data as Transaction[]).filter((row) => !row.excluida_em);
   }
   /** Página do histórico completo para o script de reclassificação. */
   async transactionsPage(offset: number, limit: number): Promise<Transaction[]> {

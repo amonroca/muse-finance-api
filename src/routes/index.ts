@@ -8,6 +8,7 @@ export function routes(controller: FinanceController, oauth: OAuthService): Rout
   // Emissão de access_token OAuth2 (issue #6, client credentials).
   router.post('/oauth/token', controller.oauthToken);
   router.get('/transacoes', requireScope('transacoes:ler', oauth), controller.list);
+  router.get('/transacoes/excluidas', requireScope('transacoes:ler', oauth), controller.listDeleted);
   router.post('/sync/item/:itemId', requireScope('sync:executar', oauth), controller.manualSync);
   router.post('/webhooks/pluggy', webhookAuth, controller.webhook);
   router.get('/saude/itens', requireScope('saude:ler', oauth), controller.itemHealth);

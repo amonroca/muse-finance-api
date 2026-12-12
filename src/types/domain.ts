@@ -31,6 +31,24 @@ export interface Transaction {
   parcela_atual: number | null;
   parcela_total: number | null;
   raw_payload: unknown;
+  /**
+   * Tombstone de exclusão na Pluggy (issue #11, sql/009). Opcionais porque
+   * o mapeamento de transações novas não os produz e bancos sem a migração
+   * não têm as colunas; só aparecem em linhas lidas do banco.
+   */
+  excluida_em?: string | null;
+  restaurada_em?: string | null;
+  exclusao_fonte?: 'webhook' | 'manual' | null;
+}
+/** Linha do feed GET /transacoes/excluidas (issue #11). */
+export interface DeletedTransaction {
+  id: string;
+  excluida_em: string | null;
+  restaurada_em: string | null;
+  data_hora: string;
+  descricao: string;
+  valor_centavos: number;
+  tipo: TransactionType;
 }
 /** Categorização em camadas por contraparte (issue #9). */
 export type CounterpartyKeyType = 'documento' | 'estabelecimento';
