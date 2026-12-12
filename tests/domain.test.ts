@@ -60,7 +60,7 @@ describe('sincronização', () => {
       transactions: async function* () { yield records; }
     } as unknown as PluggyClient;
     const upsert = vi.fn(async (_transactions: Transaction[]) => undefined);
-    const repository = { rules: vi.fn(async () => []), upsert } as unknown as FinanceRepository;
+    const repository = { rules: vi.fn(async () => []), upsert, memoryEntries: vi.fn(async () => []), cnpjCacheEntries: vi.fn(async () => []) } as unknown as FinanceRepository;
     const warning = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
 
     const total = await new SyncService(pluggy, repository).syncItem('item');

@@ -1,5 +1,5 @@
 import { supabase } from '../db/supabase';
-import { Rule, Transaction } from '../types/domain';
+import { Category, CnpjCacheEntry, MemoryEntry, Rule, Transaction } from '../types/domain';
 
 export interface PageQuery { since: string | null; cursorTime: string | null; cursorId: string | null; limit: number }
 export class FinanceRepository {
@@ -28,6 +28,52 @@ export class FinanceRepository {
   }
   async logStatus(id: number, status: 'completed' | 'ignored' | 'failed'): Promise<void> {
     const { error } = await supabase().from('webhook_events').update({ status }).eq('id', id);
+    if (error) throw error;
+  }
+
+  // Categorização em camadas por contraparte (issue #9, sql/003).
+  async memoryEntries(): Promise<MemoryEntry[]> {
+    const { data, error } = await supabase().from('counterparty_memory')
+      .select('key_type, key, document_kind, display_name, category, source, confirmed');
+    if (error) throw error;
+    return data as MemoryEntry[];
+  }
+  async upsertMemory(entry: MemoryEntry): Promise<void> {
+    const { error } = await supabase().from('counterparty_memory')
+      .upsert(entry, { onConflict: 'key_type,key' });
+    if (error) throw error;
+  }
+  async cnpjCacheEntries(): Promise<CnpjCacheEntry[]> {
+    const { data, error } = await supabase().from('cnpj_cache')
+      .select('cnpj, razao_social, nome_fantasia, cnae_fiscal, cnae_descricao, suggested_category');
+    if (error) throw error;
+    return data as CnpjCacheEntry[];
+  }
+  async upsertCnpjCache(entry: CnpjCacheEntry): Promise<void> {
+    const { error } = await supabase().from('cnpj_cache')
+      .upsert(entry, { onConflict: 'cnpj' });
+    if (error) throw error;
+  }
+  /** Débitos recentes para montar a fila de revisão (issue #9). */
+  async recentDebits(limit: number): Promise<Transaction[]> {
+    const { data, error } = await supabase().from('transactions')
+      .select('*').eq('tipo', 'debito')
+      .order('data_hora', { ascending: false }).order('id', { ascending: false })
+      .limit(limit);
+    if (error) throw error;
+    return data as Transaction[];
+  }
+  /** Página do histórico completo para o script de reclassificação. */
+  async transactionsPage(offset: number, limit: number): Promise<Transaction[]> {
+    const { data, error } = await supabase().from('transactions')
+      .select('*')
+      .order('data_hora', { ascending: true }).order('id', { ascending: true })
+      .range(offset, offset + limit - 1);
+    if (error) throw error;
+    return data as Transaction[];
+  }
+  async updateCategory(id: string, categoria: Category): Promise<void> {
+    const { error } = await supabase().from('transactions').update({ categoria }).eq('id', id);
     if (error) throw error;
   }
 }
