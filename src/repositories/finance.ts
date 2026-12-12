@@ -4,7 +4,12 @@ import { OAuthTokenRecord } from '../services/oauth';
 import { ItemHealthRecord } from '../services/item-health';
 
 export interface PageQuery { since: string | null; cursorTime: string | null; cursorId: string | null; limit: number }
+
+/** Valores detalhados de forma_pagamento da issue #10 (migração 010). */
+const FORMAS_DETALHADAS = new Set(['boleto', 'ted', 'tarifa', 'saque', 'convenio']);
+
 export class FinanceRepository {
+  private warnedFormaPagamento = false;
   async rules(): Promise<Rule[]> {
     const { data, error } = await supabase().from('categorization_rules').select('*').eq('active', true).order('priority').order('id');
     if (error) throw error;
@@ -12,8 +17,32 @@ export class FinanceRepository {
   }
   async upsert(transactions: Transaction[]): Promise<void> {
     for (let index = 0; index < transactions.length; index += 100) {
-      const { error } = await supabase().from('transactions').upsert(transactions.slice(index, index + 100), { onConflict: 'id' });
-      if (error) throw error;
+      const batch = transactions.slice(index, index + 100);
+      const { error } = await supabase().from('transactions').upsert(batch, { onConflict: 'id' });
+      if (!error) continue;
+      // Degradação graciosa (issue #10): se a migração 010 ainda não
+      // rodou, o check antigo rejeita as formas detalhadas com 23514.
+      // Em vez de quebrar o sync inteiro, regrava o lote com essas
+      // transações como `debito` (o comportamento anterior); quando a
+      // migração rodar, o próximo sync corrige os valores. A mensagem
+      // do erro não é logada: ela pode conter a linha rejeitada.
+      const degradar = error.code === '23514'
+        && batch.some((transaction) => FORMAS_DETALHADAS.has(transaction.forma_pagamento));
+      if (!degradar) throw error;
+      if (!this.warnedFormaPagamento) {
+        this.warnedFormaPagamento = true;
+        console.warn(
+          'forma_pagamento detalhada rejeitada pelo banco (migração 010 aplicada?); '
+          + 'gravando como debito até a migração rodar'
+        );
+      }
+      const { error: retryError } = await supabase().from('transactions').upsert(
+        batch.map((transaction) => FORMAS_DETALHADAS.has(transaction.forma_pagamento)
+          ? { ...transaction, forma_pagamento: 'debito' as const }
+          : transaction),
+        { onConflict: 'id' }
+      );
+      if (retryError) throw retryError;
     }
   }
   async transactionsByIds(ids: string[]): Promise<Transaction[]> {

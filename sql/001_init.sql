@@ -10,8 +10,20 @@ create table if not exists public.transactions (
         valor_centavos between 0 and 9007199254740991
     ),
     origem text not null check (origem in ('conta_corrente', 'cartao_credito')),
+    -- Valores detalhados em débito (boleto/ted/tarifa/saque/convenio)
+    -- vieram da issue #10 (sql/010); instalações novas já nascem com eles.
     forma_pagamento text not null check (
-        forma_pagamento in ('pix', 'debito', 'dinheiro', 'cartao')
+        forma_pagamento in (
+            'pix',
+            'debito',
+            'dinheiro',
+            'cartao',
+            'boleto',
+            'ted',
+            'tarifa',
+            'saque',
+            'convenio'
+        )
     ),
     categoria text not null check (
         categoria in (
