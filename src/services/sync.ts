@@ -7,6 +7,22 @@ import { ExchangeRateService } from './exchange-rate';
 import { BrasilApiClient } from './cnae';
 import { LayeredCategorizer } from './layered-categorization';
 
+/**
+ * Janelas de sincronização (issue #4): o webhook processa dentro do request
+ * (a Pluggy espera ~10s), então sincroniza só o passado recente; a
+ * reconciliação horária usa uma janela mais ampla como rede de segurança.
+ * Sync manual e item/created continuam completos (backfill/válvula de escape).
+ */
+export const JANELA_WEBHOOK_DIAS = 45;
+export const JANELA_RECONCILIACAO_DIAS = 90;
+
+/** Data inicial (YYYY-MM-DD, UTC) de uma janela de `dias` terminando em `agora`. */
+export function dataInicialJanela(dias: number, agora: Date = new Date()): string {
+  const data = new Date(Date.UTC(agora.getUTCFullYear(), agora.getUTCMonth(), agora.getUTCDate()));
+  data.setUTCDate(data.getUTCDate() - dias);
+  return data.toISOString().slice(0, 10);
+}
+
 export interface SyncMetrics {
   inseridas: number;
   atualizadas: number;

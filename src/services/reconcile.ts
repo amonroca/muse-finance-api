@@ -1,5 +1,5 @@
 import { ContaIgnorada, PluggyClient, PluggyError, PluggyItemStatus } from './pluggy';
-import { SyncService } from './sync';
+import { dataInicialJanela, JANELA_RECONCILIACAO_DIAS, SyncService } from './sync';
 import { ItemHealthService } from './item-health';
 
 export type ReconcileOutcome =
@@ -171,10 +171,13 @@ export class ReconcileService {
     }
     // UPDATED, OUTDATED (coleta parcial/com erro recuperável), 409 ou item
     // Meu Pluggy: sincroniza o que estiver disponível; upserts tornam
-    // isso idempotente.
+    // isso idempotente. Janela de 90 dias (issue #4): mais ampla que a do
+    // webhook (45), como rede de segurança, sem paginar o histórico todo
+    // a cada hora — o sync manual continua completo.
     const contasIgnoradas: ContaIgnorada[] = [];
     try {
-      result.transacoes_processadas = await this.sync.syncItem(itemId, undefined, undefined, contasIgnoradas);
+      const dateFrom = dataInicialJanela(JANELA_RECONCILIACAO_DIAS, new Date(this.now()));
+      result.transacoes_processadas = await this.sync.syncItem(itemId, dateFrom, undefined, contasIgnoradas);
       result.contas_ignoradas = { quantidade: contasIgnoradas.length, contas: contasIgnoradas };
       result.outcome = managedExternally
         ? 'managed_externally'

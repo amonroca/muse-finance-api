@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { FinanceRepository } from '../repositories/finance';
 import { BadRequest, pageResponse, parsePageQuery } from '../services/pagination';
 import { configuredItemIds, ReconcileService } from '../services/reconcile';
-import { SyncService } from '../services/sync';
+import { dataInicialJanela, JANELA_WEBHOOK_DIAS, SyncService } from '../services/sync';
 import { ContaIgnorada } from '../services/pluggy';
 import { ReviewService } from '../services/review';
 import { ItemHealthService } from '../services/item-health';
@@ -25,11 +25,20 @@ export class FinanceController {
   private readonly review: ReviewService;
   private readonly health: ItemHealthService;
   private readonly tokenRateLimiter = new TokenRateLimiter();
+  /**
+   * Dedup de webhook concorrente por item (issue #4), apenas nesta instância:
+   * instâncias serverless distintas não compartilham este Set, então retries
+   * que caírem em outra instância ainda podem sincronizar em paralelo (os
+   * upserts são idempotentes e a reconciliação horária cobre o que for
+   * coalescido aqui).
+   */
+  private readonly webhookSyncsEmAndamento = new Set<string>();
   constructor(
     private readonly repository: FinanceRepository,
     private readonly sync: SyncService,
     private readonly reconcileService?: ReconcileService,
-    private readonly oauth?: OAuthService
+    private readonly oauth?: OAuthService,
+    private readonly agora: () => Date = () => new Date()
   ) {
     this.review = new ReviewService(repository);
     this.health = new ItemHealthService(repository);
@@ -173,21 +182,40 @@ export class FinanceController {
       const logId = await this.repository.log(payload.event, payload.itemId ?? null, payload);
       try {
         if (relevantEvents.has(payload.event)) {
-          try {
-            await this.sync.syncItem(payload.itemId!);
-          } catch (error) {
-            await this.health.record({
-              itemId: payload.itemId!, status: 'error', fonte: 'webhook',
-              pluggyStatus: payload.status ?? null,
-              detalhe: error instanceof Error ? error.message : 'Falha ao sincronizar via webhook'
-            });
-            throw error;
+          const itemId = payload.itemId!;
+          if (this.webhookSyncsEmAndamento.has(itemId)) {
+            // Retry/entrega duplicada enquanto o sync deste item ainda roda
+            // nesta instância (issue #4): não inicia um segundo sync nem
+            // sobrescreve a saúde; responde 200 para a Pluggy não reenviar.
+            await this.repository.logStatus(logId, 'ignored');
+          } else {
+            this.webhookSyncsEmAndamento.add(itemId);
+            try {
+              // item/created é o backfill inicial de um item novo: completo.
+              // Os demais eventos sincronizam só a janela recente, para o
+              // request caber no tempo que a Pluggy espera (~10s).
+              const dateFrom = payload.event === 'item/created'
+                ? undefined
+                : dataInicialJanela(JANELA_WEBHOOK_DIAS, this.agora());
+              try {
+                await this.sync.syncItem(itemId, dateFrom);
+              } catch (error) {
+                await this.health.record({
+                  itemId, status: 'error', fonte: 'webhook',
+                  pluggyStatus: payload.status ?? null,
+                  detalhe: error instanceof Error ? error.message : 'Falha ao sincronizar via webhook'
+                });
+                throw error;
+              }
+              await this.health.record({
+                itemId, status: 'ok', detalhe: null,
+                pluggyStatus: payload.status ?? null, sincronizou: true, fonte: 'webhook'
+              });
+              await this.repository.logStatus(logId, 'completed');
+            } finally {
+              this.webhookSyncsEmAndamento.delete(itemId);
+            }
           }
-          await this.health.record({
-            itemId: payload.itemId!, status: 'ok', detalhe: null,
-            pluggyStatus: payload.status ?? null, sincronizou: true, fonte: 'webhook'
-          });
-          await this.repository.logStatus(logId, 'completed');
         } else if (payload.event.includes('error') && payload.itemId
           && z.string().uuid().safeParse(payload.itemId).success) {
           // item/error e afins (issue #2): registra o estado em vez de
