@@ -22,7 +22,8 @@ create table if not exists public.oauth_access_tokens (
             'sync:executar',
             'revisao:ler',
             'revisao:confirmar',
-            'saude:ler'
+            'saude:ler',
+            'categorias:corrigir'
         ]::text[]
     ),
     issued_at timestamptz not null default now(),

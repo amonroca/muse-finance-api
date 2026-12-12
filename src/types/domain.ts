@@ -52,11 +52,43 @@ export interface Transaction {
    * Correção manual de categoria (issue #17, sql/011). Opcionais pelo
    * mesmo motivo do tombstone: o mapeamento não os produz e bancos sem
    * a migração não têm as colunas. Linha manual preserva a categoria no
-   * upsert do sync; o marcador não é exposto em GET /transacoes nesta
-   * fase.
+   * upsert do sync. Desde a fase 2a, o marcador é exposto em
+   * GET /transacoes (false/null pré-011).
    */
   categoria_manual?: boolean;
   categoria_manual_em?: string | null;
+  /**
+   * Evento de desfazer e fonte do último evento manual (issue #17,
+   * fase 2a, sql/012). `categoria_manual_desfeita_em` é retido ao
+   * desfazer para o feed de correções enxergar a desproteção — limpar
+   * só o marcador apagaria o próprio evento. `categoria_manual_fonte`
+   * diz quem originou o último evento (`api` ou `app`), para a
+   * sincronização ignorar o próprio eco.
+   */
+  categoria_manual_desfeita_em?: string | null;
+  categoria_manual_fonte?: CategoriaManualFonte | null;
+}
+/** Fonte de uma correção manual de categoria (issue #17, fase 2a). */
+export type CategoriaManualFonte = 'api' | 'app';
+/** Estado manual devolvido pelos endpoints de correção (issue #17). */
+export interface CategoriaManualEstado {
+  id: string;
+  categoria: Category;
+  categoria_manual: boolean;
+  categoria_manual_em: string | null;
+}
+/** Linha do feed GET /transacoes/correcoes-manuais (issue #17). */
+export interface CorrecaoManual {
+  id: string;
+  categoria: Category;
+  categoria_manual: boolean;
+  categoria_manual_em: string | null;
+  categoria_manual_desfeita_em: string | null;
+  categoria_manual_fonte: CategoriaManualFonte | null;
+  data_hora: string;
+  descricao: string;
+  valor_centavos: number;
+  tipo: TransactionType;
 }
 /** Linha do feed GET /transacoes/excluidas (issue #11). */
 export interface DeletedTransaction {
