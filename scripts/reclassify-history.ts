@@ -1,33 +1,63 @@
 import 'dotenv/config';
 import { FinanceRepository } from '../src/repositories/finance';
-import { BrasilApiClient, CnpjLookup } from '../src/services/cnae';
-import { LayeredCategorizer } from '../src/services/layered-categorization';
+import {
+  formatRelatorioFormaEstabelecimento, reclassifyFormaEstabelecimento
+} from '../src/services/reclassify-forma-estabelecimento';
 import { CategorizationLayer } from '../src/types/domain';
 
 /**
  * Reclassifica o histórico a partir do raw_payload já salvo, sem
- * reconsultar a Pluggy (issue #9). Idempotente: só grava linhas cuja
- * categoria muda, e rodar de novo não muda mais nada.
+ * reconsultar a Pluggy. Dois modos bem diferentes:
  *
- * Uso:
+ *   npm run reclassify -- --forma-estabelecimento
+ *       Fase 3 da issue #10: corrige SÓ forma_pagamento e
+ *       estabelecimento do histórico. Não instancia categorizador,
+ *       não lê regras e não toca categoria. Dry-run por padrão;
+ *       relatório só com contagens. Rode antes de a retenção de
+ *       90 dias começar a expurgar o raw_payload (março/2027).
+ *   npm run reclassify -- --forma-estabelecimento --apply
+ *       Grava as mudanças do modo acima. Depois, rode o dry-run de
+ *       novo: ele deve reportar zero mudanças (idempotência).
+ *
  *   npm run reclassify              # dry-run (padrão): só reporta
  *   npm run reclassify -- --apply   # grava as mudanças
  *   npm run reclassify -- --sem-brasilapi
  *       não consulta CNPJs novos (usa só o cache já existente)
  *
- * Pré-requisito: migração sql/003 aplicada no Supabase.
+ * ATENÇÃO: o modo padrão (sem --forma-estabelecimento) recategoriza o
+ * histórico inteiro pelas camadas da issue #9 e sobrescreve correção
+ * manual de categoria — é o risco aberto da issue #17. Ele NÃO é a
+ * fase 3 da issue #10.
+ *
+ * Pré-requisitos: migração sql/003 para o modo padrão; migrações
+ * sql/009 e sql/010 para o modo --forma-estabelecimento.
  */
 const apply = process.argv.includes('--apply');
+const formaEstabelecimento = process.argv.includes('--forma-estabelecimento');
 const useBrasilApi = !process.argv.includes('--sem-brasilapi');
 const PAGE_SIZE = 500;
 
-const repository = new FinanceRepository();
-const lookup: CnpjLookup = useBrasilApi
-  ? new BrasilApiClient()
-  : { lookup: async () => { throw new Error('BrasilAPI desativada (--sem-brasilapi)'); } };
-const layered = new LayeredCategorizer(repository, lookup, { maxCnpjLookups: 200 });
+async function mainFormaEstabelecimento(): Promise<void> {
+  const repository = new FinanceRepository();
+  const relatorio = await reclassifyFormaEstabelecimento(repository, {
+    apply, pageSize: PAGE_SIZE
+  });
+  console.log(formatRelatorioFormaEstabelecimento(relatorio, apply));
+}
 
-async function main(): Promise<void> {
+async function mainCategorias(): Promise<void> {
+  // Import dinâmico: o modo --forma-estabelecimento nem carrega o
+  // categorizador em camadas nem o cliente de CNPJ.
+  const [{ BrasilApiClient }, { LayeredCategorizer }] = await Promise.all([
+    import('../src/services/cnae'),
+    import('../src/services/layered-categorization')
+  ]);
+  const repository = new FinanceRepository();
+  const lookup = useBrasilApi
+    ? new BrasilApiClient()
+    : { lookup: async (): Promise<never> => { throw new Error('BrasilAPI desativada (--sem-brasilapi)'); } };
+  const layered = new LayeredCategorizer(repository, lookup, { maxCnpjLookups: 200 });
+
   const rules = await repository.rules();
   await layered.prepare();
 
@@ -73,6 +103,7 @@ async function main(): Promise<void> {
   }
 }
 
+const main = formaEstabelecimento ? mainFormaEstabelecimento : mainCategorias;
 main().catch((error) => {
   console.error(error instanceof Error ? error.message : error);
   process.exitCode = 1;
