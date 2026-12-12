@@ -3,7 +3,14 @@ import { z } from 'zod';
 import { categorize } from '../services/categorization';
 import { PaymentMethod, Rule, Transaction } from '../types/domain';
 
-export const accountSchema = z.object({ id: z.string().min(1), type: z.string(), subtype: z.string().nullish(), currencyCode: z.string().optional() }).passthrough();
+// balance/updatedAt alimentam GET /contas/saldos; número de conta,
+// agência e documentos nunca são lidos aqui (passthrough só ignora).
+export const accountSchema = z.object({
+  id: z.string().min(1), type: z.string(), subtype: z.string().nullish(),
+  currencyCode: z.string().optional(),
+  balance: z.union([z.number(), z.string()]).nullish(),
+  updatedAt: z.string().nullish()
+}).passthrough();
 export const pluggyTransactionSchema = z.object({
   id: z.string().min(1), accountId: z.string().min(1), date: z.string().datetime({ offset: true }),
   description: z.string().min(1), amount: z.union([z.number(), z.string()]), currencyCode: z.string(),
@@ -23,6 +30,13 @@ export type PluggyTransaction = z.infer<typeof pluggyTransactionSchema>;
 export function toCents(amount: string | number): number {
   const cents = new Decimal(amount).abs().mul(100);
   if (!cents.isFinite() || !cents.isInteger() || cents.gt(Number.MAX_SAFE_INTEGER)) throw new Error('Invalid BRL amount');
+  return cents.toNumber();
+}
+
+/** Centavos inteiros com sinal (saldo pode ser negativo, ex.: cheque especial). */
+export function toCentsSigned(amount: string | number): number {
+  const cents = new Decimal(amount).mul(100);
+  if (!cents.isFinite() || !cents.isInteger() || cents.abs().gt(Number.MAX_SAFE_INTEGER)) throw new Error('Invalid balance amount');
   return cents.toNumber();
 }
 

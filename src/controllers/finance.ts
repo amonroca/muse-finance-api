@@ -8,6 +8,7 @@ import { ContaIgnorada } from '../services/pluggy';
 import { registrarLog } from '../services/log';
 import { ReviewService } from '../services/review';
 import { ItemHealthService } from '../services/item-health';
+import { SaldosService } from '../services/saldos';
 import { OAuthError, OAuthService, TokenRateLimiter } from '../services/oauth';
 import { CategoriaManualService, CorrecaoManualError } from '../services/categoria-manual';
 import { categories } from '../types/domain';
@@ -48,7 +49,8 @@ export class FinanceController {
     private readonly sync: SyncService,
     private readonly reconcileService?: ReconcileService,
     private readonly oauth?: OAuthService,
-    private readonly agora: () => Date = () => new Date()
+    private readonly agora: () => Date = () => new Date(),
+    private readonly saldosService?: SaldosService
   ) {
     this.review = new ReviewService(repository);
     this.health = new ItemHealthService(repository);
@@ -424,6 +426,24 @@ export class FinanceController {
       console.error('Saúde dos itens indisponível (migração 005 aplicada?)', error instanceof Error ? error.message : 'erro desconhecido');
       response.status(503).json({ erro: { codigo: 'temporarily_unavailable', mensagem: 'Saúde dos itens indisponível; verifique as migrações 005/006 no Supabase.' } });
     }
+  };
+  /**
+   * Saldos das contas dos itens configurados (escopo contas:ler).
+   * Itens Meu Pluggy: saldo da última atualização do portal (24h ou
+   * sync manual), não tempo real. Falha em um item não derruba os
+   * outros (vem como `erro` no item).
+   */
+  accountBalances: RequestHandler = async (_request, response, _next) => {
+    if (!this.saldosService) {
+      response.status(503).json({ erro: { codigo: 'temporarily_unavailable', mensagem: 'Consulta de saldos não configurada no servidor' } });
+      return;
+    }
+    const itemIds = configuredItemIds();
+    if (itemIds.length === 0) {
+      response.status(503).json({ erro: { codigo: 'temporarily_unavailable', mensagem: 'PLUGGY_ITEM_IDS não configurado' } });
+      return;
+    }
+    response.json(await this.saldosService.saldos(itemIds));
   };
   reviewPending: RequestHandler = async (_request, response, next) => {
     try {
