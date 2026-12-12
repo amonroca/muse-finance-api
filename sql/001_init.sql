@@ -63,6 +63,14 @@ create table if not exists public.transactions (
     exclusao_fonte text check (
         exclusao_fonte is null or exclusao_fonte in ('webhook', 'manual')
     ),
+    -- Correção manual de categoria (issue #17, sql/011): linha manual
+    -- preserva a categoria no upsert do sync, que atualiza todo o resto.
+    categoria_manual boolean not null default false,
+    categoria_manual_em timestamptz,
+    check (
+        (categoria_manual and categoria_manual_em is not null)
+        or (not categoria_manual and categoria_manual_em is null)
+    ),
     created_at timestamptz not null default now(),
     updated_at timestamptz not null default now(),
     check (
@@ -86,6 +94,8 @@ create index if not exists transactions_excluida_em_idx on public.transactions (
 where excluida_em is not null;
 create index if not exists transactions_restaurada_em_idx on public.transactions (restaurada_em)
 where restaurada_em is not null;
+create index if not exists transactions_categoria_manual_idx on public.transactions (categoria_manual_em)
+where categoria_manual;
 create table if not exists public.categorization_rules (
     id bigint generated always as identity primary key,
     priority integer not null default 100,
@@ -232,6 +242,51 @@ create or replace function public.list_muse_excluidas(
             t.id asc
         limit p_limit;
     $$;
+-- Upsert do sync preservando a categoria de linha manual (issue #17):
+-- todos os campos vindos da Pluggy atualizam normalmente (valor,
+-- descrição, forma, estabelecimento, payload etc.), mas categoria só
+-- muda em linha automática. categoria_manual, categoria_manual_em,
+-- tombstone (excluida_em/restaurada_em/exclusao_fonte) e created_at
+-- nunca são tocados aqui. Linha nova nasce automática pelos defaults.
+create or replace function public.upsert_muse_transactions(p_transacoes jsonb)
+returns void
+language sql
+security invoker
+set search_path = public, pg_temp
+as $$
+    insert into public.transactions (
+        id, external_id, item_id, account_id, data_hora, descricao,
+        estabelecimento, valor_centavos, origem, forma_pagamento,
+        categoria, tipo, parcela_atual, parcela_total, raw_payload
+    )
+    select
+        entrada.id, entrada.external_id, entrada.item_id, entrada.account_id,
+        entrada.data_hora, entrada.descricao, entrada.estabelecimento,
+        entrada.valor_centavos, entrada.origem, entrada.forma_pagamento,
+        entrada.categoria, entrada.tipo, entrada.parcela_atual,
+        entrada.parcela_total, entrada.raw_payload
+    from jsonb_populate_recordset(null::public.transactions, p_transacoes) as entrada
+    on conflict (id) do update set
+        external_id = excluded.external_id,
+        item_id = excluded.item_id,
+        account_id = excluded.account_id,
+        data_hora = excluded.data_hora,
+        descricao = excluded.descricao,
+        estabelecimento = excluded.estabelecimento,
+        valor_centavos = excluded.valor_centavos,
+        origem = excluded.origem,
+        forma_pagamento = excluded.forma_pagamento,
+        categoria = case
+            when public.transactions.categoria_manual
+                then public.transactions.categoria
+            else excluded.categoria
+        end,
+        tipo = excluded.tipo,
+        parcela_atual = excluded.parcela_atual,
+        parcela_total = excluded.parcela_total,
+        raw_payload = excluded.raw_payload;
+$$;
+
 alter table public.transactions enable row level security;
 alter table public.categorization_rules enable row level security;
 alter table public.webhook_events enable row level security;
@@ -250,3 +305,8 @@ from public,
     anon,
     authenticated;
 grant execute on function public.list_muse_excluidas(timestamptz, integer) to service_role;
+revoke all on function public.upsert_muse_transactions(jsonb)
+from public,
+    anon,
+    authenticated;
+grant execute on function public.upsert_muse_transactions(jsonb) to service_role;
