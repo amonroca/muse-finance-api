@@ -3,6 +3,8 @@ import { requiredEnv } from '../config/env';
 import { accountSchema, Account } from '../mappers/transaction';
 
 const baseUrl = 'https://api.pluggy.ai';
+const maxTentativas = 3;
+const maxEspera = 2 ** 31 - 1;
 const pageSchema = z.object({ results: z.array(accountSchema), totalPages: z.number().int().nonnegative() });
 const transactionPageSchema = z.object({ results: z.array(z.unknown()), next: z.string().nullable() });
 const itemStatusSchema = z.object({
@@ -11,6 +13,34 @@ const itemStatusSchema = z.object({
   executionStatus: z.string().optional(),
   error: z.object({ code: z.string(), message: z.string() }).nullable().optional()
 }).passthrough();
+
+async function fetchPluggy(url: string, init: RequestInit, timeout: number): Promise<{ response: Response; payload?: unknown }> {
+  for (let tentativa = 1; ; tentativa++) {
+    let response: Response;
+    try {
+      response = await fetch(url, { ...init, signal: AbortSignal.timeout(timeout) });
+      if (response.ok) return { response, payload: await response.json() };
+    } catch (error) {
+      const cause = error instanceof Error ? error.cause : undefined;
+      const code = typeof cause === 'object' && cause !== null && 'code' in cause ? cause.code : undefined;
+      const timeoutRede = error instanceof Error && (error.name === 'TimeoutError' || error.name === 'AbortError'
+        || code === 'ETIMEDOUT' || code === 'UND_ERR_CONNECT_TIMEOUT' || code === 'UND_ERR_HEADERS_TIMEOUT' || code === 'UND_ERR_BODY_TIMEOUT');
+      if (!timeoutRede || tentativa >= maxTentativas) throw error;
+      await new Promise((resolve) => setTimeout(resolve, Math.random() * 1000 * 2 ** (tentativa - 1)));
+      continue;
+    }
+
+    if ((response.status !== 429 && (response.status < 500 || response.status > 599)) || tentativa >= maxTentativas) return { response };
+    const retryAfter = response.headers.get('Retry-After')?.trim();
+    const esperaServidor = retryAfter && /^\d+$/.test(retryAfter)
+      ? Number(retryAfter) * 1000
+      : retryAfter ? Date.parse(retryAfter) - Date.now() : 0;
+    if (esperaServidor > maxEspera) return { response };
+    const espera = Math.max(Number.isFinite(esperaServidor) ? esperaServidor : 0, Math.random() * 1000 * 2 ** (tentativa - 1));
+    await response.body?.cancel().catch(() => undefined);
+    await new Promise((resolve) => setTimeout(resolve, espera));
+  }
+}
 
 export type PluggyItemStatus = z.infer<typeof itemStatusSchema>;
 export interface ContaIgnorada {
@@ -32,21 +62,20 @@ export class PluggyClient {
 
   private async authenticate(): Promise<string> {
     if (this.apiKey && Date.now() < this.expiresAt) return this.apiKey;
-    const response = await fetch(`${baseUrl}/auth`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ clientId: requiredEnv('PLUGGY_CLIENT_ID'), clientSecret: requiredEnv('PLUGGY_CLIENT_SECRET') }), signal: AbortSignal.timeout(15000) });
+    const { response, payload } = await fetchPluggy(`${baseUrl}/auth`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ clientId: requiredEnv('PLUGGY_CLIENT_ID'), clientSecret: requiredEnv('PLUGGY_CLIENT_SECRET') }) }, 15000);
     if (!response.ok) throw new Error(`Pluggy authentication failed (${response.status})`);
-    const payload = z.object({ apiKey: z.string().min(1) }).parse(await response.json());
-    this.apiKey = payload.apiKey;
+    const auth = z.object({ apiKey: z.string().min(1) }).parse(payload);
+    this.apiKey = auth.apiKey;
     this.expiresAt = Date.now() + 110 * 60 * 1000;
-    return payload.apiKey;
+    return auth.apiKey;
   }
   private async request(path: string, init: { method?: string; body?: unknown } = {}, retry = true): Promise<unknown> {
     const key = await this.authenticate();
-    const response = await fetch(`${baseUrl}${path}`, {
+    const { response, payload } = await fetchPluggy(`${baseUrl}${path}`, {
       method: init.method ?? 'GET',
       headers: { 'X-API-KEY': key, ...(init.body !== undefined ? { 'Content-Type': 'application/json' } : {}) },
-      body: init.body !== undefined ? JSON.stringify(init.body) : undefined,
-      signal: AbortSignal.timeout(30000)
-    });
+      body: init.body !== undefined ? JSON.stringify(init.body) : undefined
+    }, 30000);
     if (response.status === 401 && retry) { this.apiKey = undefined; return this.request(path, init, false); }
     if (!response.ok) {
       const payload = await response.json().catch(() => null) as { code?: unknown; codeDescription?: unknown; message?: unknown } | null;
@@ -58,7 +87,7 @@ export class PluggyClient {
       const detail = typeof payload?.message === 'string' ? `: ${payload.message}` : '';
       throw new PluggyError(response.status, code, `Pluggy request failed (${response.status}${code ? ` ${code}` : ''})${detail}`);
     }
-    return response.json();
+    return payload;
   }
   private async get(path: string): Promise<unknown> {
     return this.request(path);
