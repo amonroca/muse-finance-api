@@ -3,38 +3,49 @@ import { FinanceRepository } from '../src/repositories/finance';
 import {
   formatRelatorioFormaEstabelecimento, reclassifyFormaEstabelecimento
 } from '../src/services/reclassify-forma-estabelecimento';
-import { CategorizationLayer } from '../src/types/domain';
+import {
+  formatRelatorioCategorias, reclassifyCategorias
+} from '../src/services/reclassify-categorias';
 
 /**
  * Reclassifica o histórico a partir do raw_payload já salvo, sem
- * reconsultar a Pluggy. Dois modos bem diferentes:
+ * reconsultar a Pluggy. Dois modos bem diferentes. Rode pelo tsx
+ * direto: no PowerShell, `npm run reclassify -- --flag` perde a flag
+ * e o script cai no modo padrão sem avisar (follow-up da issue #10).
  *
- *   npm run reclassify -- --forma-estabelecimento
+ *   npx tsx scripts/reclassify-history.ts --forma-estabelecimento
  *       Fase 3 da issue #10: corrige SÓ forma_pagamento e
  *       estabelecimento do histórico. Não instancia categorizador,
  *       não lê regras e não toca categoria. Dry-run por padrão;
  *       relatório só com contagens. Rode antes de a retenção de
  *       90 dias começar a expurgar o raw_payload (março/2027).
- *   npm run reclassify -- --forma-estabelecimento --apply
+ *   npx tsx scripts/reclassify-history.ts --forma-estabelecimento --apply
  *       Grava as mudanças do modo acima. Depois, rode o dry-run de
  *       novo: ele deve reportar zero mudanças (idempotência).
  *
- *   npm run reclassify              # dry-run (padrão): só reporta
- *   npm run reclassify -- --apply   # grava as mudanças
- *   npm run reclassify -- --sem-brasilapi
- *       não consulta CNPJs novos (usa só o cache já existente)
+ *   npx tsx scripts/reclassify-history.ts
+ *       Modo padrão: recategoriza o histórico pelas camadas da
+ *       issue #9. Dry-run por padrão e somente leitura de verdade:
+ *       não grava categoria, memória nem cache de CNAE.
+ *   npx tsx scripts/reclassify-history.ts --apply
+ *       Grava as categorias recalculadas. Correção manual
+ *       (categoria_manual, issue #17) é pulada e contada, nunca
+ *       sobrescrita; excluídas e linhas sem raw_payload também.
+ *   npx tsx scripts/reclassify-history.ts --sem-brasilapi
+ *       Não consulta CNPJs novos (usa só o cache já existente).
+ *   npx tsx scripts/reclassify-history.ts --aquecer-cache-cnae
+ *       Dry-run gravando memória/cache de sugestões de CNAE, sem
+ *       gravar categoria. É a única escrita de um dry-run, e só com
+ *       esta flag explícita.
  *
- * ATENÇÃO: o modo padrão (sem --forma-estabelecimento) recategoriza o
- * histórico inteiro pelas camadas da issue #9 e sobrescreve correção
- * manual de categoria — é o risco aberto da issue #17. Ele NÃO é a
- * fase 3 da issue #10.
- *
- * Pré-requisitos: migração sql/003 para o modo padrão; migrações
- * sql/009 e sql/010 para o modo --forma-estabelecimento.
+ * Pré-requisitos: migração sql/003 para o modo padrão, sql/011 para o
+ * --apply dele (guarda de categoria manual); migrações sql/009 e
+ * sql/010 para o modo --forma-estabelecimento.
  */
 const apply = process.argv.includes('--apply');
 const formaEstabelecimento = process.argv.includes('--forma-estabelecimento');
 const useBrasilApi = !process.argv.includes('--sem-brasilapi');
+const aquecerCacheCnae = process.argv.includes('--aquecer-cache-cnae');
 const PAGE_SIZE = 500;
 
 async function mainFormaEstabelecimento(): Promise<void> {
@@ -56,51 +67,18 @@ async function mainCategorias(): Promise<void> {
   const lookup = useBrasilApi
     ? new BrasilApiClient()
     : { lookup: async (): Promise<never> => { throw new Error('BrasilAPI desativada (--sem-brasilapi)'); } };
-  const layered = new LayeredCategorizer(repository, lookup, { maxCnpjLookups: 200 });
+  const layered = new LayeredCategorizer(repository, lookup, {
+    maxCnpjLookups: 200,
+    // Dry-run somente leitura (issue #17): sugestão de CNAE vale na
+    // sessão, mas não persiste memória/cache, salvo flag explícita.
+    persistSuggestions: apply || aquecerCacheCnae
+  });
 
   const rules = await repository.rules();
-  await layered.prepare();
-
-  const byLayer = new Map<CategorizationLayer, number>();
-  const transitions = new Map<string, number>();
-  let scanned = 0;
-  let changed = 0;
-
-  for (let offset = 0; ; offset += PAGE_SIZE) {
-    const page = await repository.transactionsPage(offset, PAGE_SIZE);
-    if (page.length === 0) break;
-    for (const transaction of page) {
-      scanned++;
-      const raw = (transaction.raw_payload ?? {}) as {
-        subcategory?: string | null;
-        category?: string | null;
-        merchant?: { category?: string | null } | null;
-      };
-      const result = await layered.categorize(
-        transaction, transaction.raw_payload, rules,
-        [raw.subcategory, raw.category, raw.merchant?.category]
-      );
-      byLayer.set(result.camada, (byLayer.get(result.camada) ?? 0) + 1);
-      if (result.categoria !== transaction.categoria) {
-        changed++;
-        const transition = `${transaction.categoria} -> ${result.categoria} (${result.camada})`;
-        transitions.set(transition, (transitions.get(transition) ?? 0) + 1);
-        if (apply) await repository.updateCategory(transaction.id, result.categoria);
-      }
-    }
-    if (page.length < PAGE_SIZE) break;
-  }
-
-  console.log(`${apply ? 'APLICADO' : 'DRY-RUN (nada gravado; use --apply para gravar)'}`);
-  console.log(`Transações analisadas: ${scanned}`);
-  console.log('Decididas por camada:');
-  for (const [layer, count] of [...byLayer.entries()].sort((a, b) => b[1] - a[1])) {
-    console.log(`  ${layer}: ${count}`);
-  }
-  console.log(`Categorias que ${apply ? 'mudaram' : 'mudariam'}: ${changed}`);
-  for (const [transition, count] of [...transitions.entries()].sort((a, b) => b[1] - a[1])) {
-    console.log(`  ${transition}: ${count}`);
-  }
+  const relatorio = await reclassifyCategorias(repository, layered, rules, {
+    apply, pageSize: PAGE_SIZE
+  });
+  console.log(formatRelatorioCategorias(relatorio, apply));
 }
 
 const main = formaEstabelecimento ? mainFormaEstabelecimento : mainCategorias;

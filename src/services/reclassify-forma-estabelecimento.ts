@@ -10,8 +10,8 @@ import { Origin, PaymentMethod, TransactionType } from '../types/domain';
  * instancia categorizador nem lê regras) e o único update possível é
  * `updateFormaEstabelecimento`, cujo payload tem somente as colunas
  * forma_pagamento e estabelecimento. Recategorizar histórico é o modo
- * padrão de scripts/reclassify-history.ts e sobrescreve correção
- * manual — é o risco aberto da issue #17, não esta fase.
+ * padrão de scripts/reclassify-history.ts, que desde a fase 1 da
+ * issue #17 pula e conta linhas com correção manual protegida.
  *
  * Guardas: linha sem raw_payload (expurgado pela retenção de 90 dias)
  * é pulada e contada, nunca recalculada nem apagada; linha excluída

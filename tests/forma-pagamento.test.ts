@@ -199,11 +199,13 @@ describe('upsert sem a migração 010 degrada para debito', () => {
     categoria: 'Outros', tipo: 'debito', parcela_atual: null, parcela_total: null,
     raw_payload: null
   });
+  // Desde a issue #17 o upsert vai pelo RPC upsert_muse_transactions;
+  // a degradação de forma continua valendo nesse caminho.
   const mockUpsert = (results: Array<{ error: unknown }>) => {
-    const upsert = vi.fn();
-    for (const result of results) upsert.mockResolvedValueOnce(result);
-    vi.mocked(supabase).mockReturnValue({ from: vi.fn(() => ({ upsert })) } as never);
-    return upsert;
+    const rpc = vi.fn();
+    for (const result of results) rpc.mockResolvedValueOnce(result);
+    vi.mocked(supabase).mockReturnValue({ rpc } as never);
+    return rpc;
   };
 
   it('check constraint (23514) com forma detalhada regrava como debito e avisa sem dado sensível', async () => {
@@ -216,9 +218,10 @@ describe('upsert sem a migração 010 degrada para debito', () => {
     await new FinanceRepository().upsert([transaction('boleto')]);
 
     expect(upsert).toHaveBeenCalledTimes(2);
-    expect(upsert.mock.calls[1]?.[0]).toEqual([
-      expect.objectContaining({ forma_pagamento: 'debito' })
-    ]);
+    expect(upsert.mock.calls[0]?.[0]).toBe('upsert_muse_transactions');
+    expect(upsert.mock.calls[1]?.[1]).toEqual({
+      p_transacoes: [expect.objectContaining({ forma_pagamento: 'debito' })]
+    });
     expect(warning).toHaveBeenCalledOnce();
     expect(JSON.stringify(warning.mock.calls)).not.toContain('sensivel');
   });

@@ -13,8 +13,12 @@ import { BadRequest } from './pagination';
  *   cache para o CNPJ;
  * - sugestões de CNAE já aplicadas mas ainda não confirmadas.
  *
- * Confirmar grava memória manual (camadas 1/3) e vale a partir da
- * próxima sincronização, que recategoriza o histórico inteiro.
+ * Confirmar grava memória manual (camadas 1/2) e vale conforme a
+ * janela do próximo sync recategorizar cada transação (webhook 45
+ * dias, reconciliação 90 dias, sync manual completo). Confirmar é
+ * memória de grupo: não marca cada transação como correção manual
+ * protegida (categoria_manual, issue #17) nem altera transação já
+ * protegida.
  */
 export interface ReviewStore {
   memoryEntries(): Promise<MemoryEntry[]>;

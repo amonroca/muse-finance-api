@@ -48,6 +48,15 @@ export interface Transaction {
   excluida_em?: string | null;
   restaurada_em?: string | null;
   exclusao_fonte?: 'webhook' | 'manual' | null;
+  /**
+   * Correção manual de categoria (issue #17, sql/011). Opcionais pelo
+   * mesmo motivo do tombstone: o mapeamento não os produz e bancos sem
+   * a migração não têm as colunas. Linha manual preserva a categoria no
+   * upsert do sync; o marcador não é exposto em GET /transacoes nesta
+   * fase.
+   */
+  categoria_manual?: boolean;
+  categoria_manual_em?: string | null;
 }
 /** Linha do feed GET /transacoes/excluidas (issue #11). */
 export interface DeletedTransaction {

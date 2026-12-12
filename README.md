@@ -23,6 +23,7 @@ sql/003_counterparty_categorization.sql memória de contraparte e cache de CNPJ 
 sql/004_oauth_tokens.sql      access tokens OAuth2 opacos, só hash (issue #6)
 sql/009_transaction_tombstones.sql tombstone de exclusões e feed (issue #11)
 sql/010_forma_pagamento_detalhada.sql forma_pagamento detalhada (issue #10)
+sql/011_categoria_manual.sql  proteção de correção manual de categoria (issue #17)
 tests/                       testes automatizados
 ```
 
@@ -199,10 +200,12 @@ O script de reclassificação tem um modo separado que corrige **só** `forma_pa
 
 Ordem de execução (gates): dry-run, aprovação do relatório, `--apply`, dry-run de novo com zero mudanças como prova de idempotência. O relatório tem só contagens — transições de forma, estabelecimento preenchido por forma, alertas, quebra por ano-mês — sem nome de recebedor, documento ou descrição. Pré-requisitos: migrações `sql/009` e `sql/010` aplicadas e as variáveis do Supabase no `.env` local. **Prazo:** rode antes de a retenção de 90 dias começar a expurgar o `raw_payload`, por volta de março/2027; linha com payload expurgado fica como está para sempre.
 
+Rode pelo `tsx` direto — no PowerShell, `npm run reclassify -- --flag` perde a flag e o script cai no modo padrão (de categorias) sem avisar:
+
 ```sh
-npm run reclassify -- --forma-estabelecimento           # dry-run: só o relatório
-npm run reclassify -- --forma-estabelecimento --apply   # grava, após aprovar o relatório
-npm run reclassify -- --forma-estabelecimento           # de novo: zero mudanças
+npx tsx scripts/reclassify-history.ts --forma-estabelecimento           # dry-run: só o relatório
+npx tsx scripts/reclassify-history.ts --forma-estabelecimento --apply   # grava, após aprovar o relatório
+npx tsx scripts/reclassify-history.ts --forma-estabelecimento           # de novo: zero mudanças
 ```
 
 ## Reconciliação agendada
@@ -327,13 +330,23 @@ Ativação: execute [sql/005_item_health.sql](sql/005_item_health.sql) uma únic
 
 ## Categorização
 
-Pagamentos identificados na descrição como fatura de cartão (débito com descrição iniciada por `pagamento`, `pgto` ou `pagto`, contendo `fatura` e `cartão`) são classificados como `Excluir`, independentemente do valor e da memória de contraparte. Boletos genéricos em conta corrente não são identificados como fatura apenas pelo valor; quando necessário, use uma regra de categorização ou a memória de contraparte.
+Pagamentos identificados na descrição como fatura de cartão (débito com descrição iniciada por `pagamento`, `pgto` ou `pagto`, contendo `fatura` e `cartão`) são classificados como `Excluir`, independentemente do valor e da memória de contraparte, para não contar a fatura duas vezes. Boletos genéricos em conta corrente não são identificados como fatura apenas pelo valor; quando necessário, use uma regra de categorização ou a memória de contraparte.
 
-A categoria dos demais débitos é decidida em camadas por contraparte (issue #9), nesta ordem:
+### Correção manual protegida (issue #17)
 
-1. **Memória por documento** — CPF/CNPJ do recebedor (`paymentData.receiver.documentNumber`, validado pelo dígito verificador) já confirmado uma vez em `counterparty_memory` decide para sempre, independente da descrição. Cobre bem Pix e boleto.
-2. **Sugestão por CNAE** — para CNPJ novo, a API consulta a [BrasilAPI](https://brasilapi.com.br) (dados abertos da Receita, sem chave) e sugere a categoria pelo CNAE principal (mapa inicial em `src/services/cnae.ts`: supermercado/atacado alimentício → `Mercado`, posto → `Combustível`, farmácia → `Farmácia`, restaurante → `Restaurante`, escola → `Educação` etc.; CNAEs ambíguos como banco e imobiliária não geram sugestão). Cada CNPJ é consultado **uma única vez** e fica em `cnpj_cache` para sempre, inclusive o resultado negativo. A sugestão é aplicada de imediato, mas nasce **não confirmada** na memória e aparece na fila de revisão até ser confirmada ou corrigida; a correção vira memória manual e prevalece. Falha transitória da BrasilAPI não é cacheada nem quebra a sincronização — a próxima camada decide e a consulta é refeita na próxima sync. Há um orçamento de consultas por sincronização para caber no limite da função serverless.
-3. **Memória por estabelecimento** — `merchant.name` normalizado (sem acentos/caixa/pontuação, sem prefixo de adquirente, sufixo societário ou código de loja) confirmado uma vez decide para sempre. É a camada das compras de cartão/débito, cujo payload não traz documento da loja.
+São três mecanismos diferentes, e não se confundem:
+
+- **Correção manual pontual** — vale só para aquela transação. A linha ganha o marcador `categoria_manual` (+ `categoria_manual_em`, migração [sql/011_categoria_manual.sql](sql/011_categoria_manual.sql)) e o upsert do sync passa a preservar a categoria dela atomicamente no banco, atualizando todo o resto (valor, descrição, forma de pagamento, estabelecimento, payload). Webhook, reconciliação, sync manual e importação não desfazem a correção, e regra ou memória nova também não altera linha protegida. Nesta fase a proteção é estrutural: o endpoint para corrigir uma transação (e sincronizar com o Controle de Gastos) vem na fase seguinte da issue; até lá, marcar é uma operação de banco (`categoria_manual = true` com `categoria_manual_em = now()`, sempre os dois juntos — há check de consistência). Desfazer é limpar os dois campos; a partir daí a linha volta a recategorizar nos syncs. O marcador não é exposto em `GET /transacoes` nesta fase, cujo formato não muda. Correções manuais anteriores à migração não são identificáveis com certeza e não ganham backfill automático: toda linha existente nasce automática.
+- **Memória de contraparte** — vale para o grupo (documento ou estabelecimento), confirmada na fila de revisão. Confirmar **não** congela cada transação como manual: as transações seguem a memória conforme a janela de cada sync recategorizar (webhook 45 dias, reconciliação 90 dias, sync manual completo), e uma linha já protegida pontualmente não muda quando a memória muda. Para corrigir o grupo, reconfirme com a categoria certa.
+- **Regra de categorização** — pattern sobre descrição/estabelecimento/etc., criada por SQL em `categorization_rules`. É a camada mais fraca antes do fallback e também não altera linha protegida.
+
+**Ordem de ativação:** execute a migração `011` no SQL Editor do Supabase **antes** do merge/deploy desta fase (o deploy da Vercel é automático). Se a API subir antes, o sync não quebra: sem a função RPC `upsert_muse_transactions`, ele cai para o upsert antigo com um warning e a proteção só passa a valer depois da migração. A migração é idempotente e pode ser executada novamente.
+
+A categoria dos demais débitos é decidida em camadas por contraparte (issue #9), nesta ordem — a correção manual pontual protegida fica acima de todas, pela preservação no upsert:
+
+1. **Memória manual por documento** — CPF/CNPJ do recebedor (`paymentData.receiver.documentNumber`, validado pelo dígito verificador) confirmado uma vez em `counterparty_memory`. Cobre bem Pix e boleto.
+2. **Memória manual por estabelecimento** — `merchant.name` normalizado (sem acentos/caixa/pontuação, sem prefixo de adquirente, sufixo societário ou código de loja) confirmado uma vez. É a camada das compras de cartão/débito, cujo payload não traz documento da loja. Vence a sugestão de CNAE não confirmada.
+3. **Sugestão por CNAE** — para CNPJ novo, a API consulta a [BrasilAPI](https://brasilapi.com.br) (dados abertos da Receita, sem chave) e sugere a categoria pelo CNAE principal (mapa inicial em `src/services/cnae.ts`: supermercado/atacado alimentício → `Mercado`, posto → `Combustível`, farmácia → `Farmácia`, restaurante → `Restaurante`, escola → `Educação` etc.; CNAEs ambíguos como banco e imobiliária não geram sugestão). Cada CNPJ é consultado **uma única vez** e fica em `cnpj_cache` para sempre, inclusive o resultado negativo. A sugestão é aplicada de imediato, mas nasce **não confirmada** na memória, aparece na fila de revisão até ser confirmada ou corrigida e **nunca sobrescreve memória manual** — nem se a confirmação acontecer durante um sync. Falha transitória da BrasilAPI não é cacheada nem quebra a sincronização — a próxima camada decide e a consulta é refeita na próxima sync. Há um orçamento de consultas por sincronização para caber no limite da função serverless.
 4. **Fallback** — comportamento anterior: exclusões e categorias fixas por descrição, regras ativas de `categorization_rules` em ordem de `priority`/`id` (`match_field` aceita `descricao`, `estabelecimento`, `origem`, `tipo` ou `keyword`; `match_type` aceita `contains`, `equals` ou `starts_with`; comparação sem caixa e acentos) e, por fim, subcategoria/categoria/categoria do estabelecimento da Pluggy. Desconhecidos tornam-se `Outros`.
 
 Créditos não usam as camadas 1–3 (o recebedor é o próprio usuário). Sem as tabelas da migração `003`, a API degrada para o fallback com warning no log — o deploy pode preceder a migração.
@@ -341,17 +354,18 @@ Créditos não usam as camadas 1–3 (o recebedor é o próprio usuário). Sem a
 ### Migração e reclassificação do histórico
 
 1. No SQL Editor do Supabase, execute [sql/003_counterparty_categorization.sql](sql/003_counterparty_categorization.sql) uma única vez. Ele cria `counterparty_memory` e `cnpj_cache`, com RLS habilitado e sem acesso para `anon`/`authenticated`, no mesmo padrão das demais tabelas.
-2. Opcionalmente, reclassifique o histórico a partir do `raw_payload` já salvo, sem reconsultar a Pluggy. O script é idempotente e, por padrão, só reporta (dry-run) quantas transações mudariam de categoria, por camada e por transição:
+2. Opcionalmente, reclassifique o histórico a partir do `raw_payload` já salvo, sem reconsultar a Pluggy. Rode pelo `tsx` direto — no PowerShell, `npm run reclassify -- --flag` perde a flag e cai no modo padrão sem avisar. Por padrão é dry-run **somente leitura de verdade**: só reporta quantas transações mudariam de categoria, por camada e por transição, sem gravar categoria, memória nem cache de CNAE:
 
 ```sh
-npm run reclassify                 # dry-run
-npm run reclassify -- --apply      # grava as mudanças
-npm run reclassify -- --sem-brasilapi   # usa só o cache de CNPJ existente
+npx tsx scripts/reclassify-history.ts                    # dry-run, zero escrita
+npx tsx scripts/reclassify-history.ts --apply            # grava as mudanças
+npx tsx scripts/reclassify-history.ts --sem-brasilapi    # usa só o cache de CNPJ existente
+npx tsx scripts/reclassify-history.ts --aquecer-cache-cnae  # dry-run gravando só memória/cache de CNAE
 ```
 
-**Atenção:** esse modo padrão recategoriza o histórico inteiro e sobrescreve correção manual de categoria — é o risco aberto da issue #17. Ele não é a fase 3 da issue #10; para corrigir só forma de pagamento e estabelecimento do histórico, sem tocar categoria, use o modo `--forma-estabelecimento` descrito em [Forma de pagamento e estabelecimento](#forma-de-pagamento-e-estabelecimento-issue-10).
+O relatório conta separadamente as linhas puladas: correção manual protegida (nunca recategorizada, nem com `--apply` — o update repete a guarda `categoria_manual = false` no banco), excluídas (tombstone) e sem `raw_payload` (expurgado pela retenção; nunca recalculadas só pela descrição). A paginação é por cursor `(data_hora, id)`. Pré-requisitos: migração `003` e, para o `--apply`, a `011` — sem ela o update falha explicando a migração pendente, em vez de gravar sem proteção. Para corrigir só forma de pagamento e estabelecimento do histórico, sem tocar categoria, use o modo `--forma-estabelecimento` descrito em [Forma de pagamento e estabelecimento](#forma-de-pagamento-e-estabelecimento-issue-10).
 
-Confirmações feitas na fila de revisão também valem para o histórico na próxima sincronização completa (sync manual), que recategoriza tudo; webhook e reconciliação recategorizam apenas as suas janelas (45 e 90 dias). O script é só para aplicar de imediato e enxergar o impacto antes.
+Confirmações feitas na fila de revisão valem conforme a janela de cada sync recategorizar cada transação (webhook 45 dias, reconciliação 90 dias, sync manual completo); o script é só para aplicar de imediato e enxergar o impacto antes.
 
 ### Fila de revisão
 
