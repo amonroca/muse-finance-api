@@ -68,6 +68,7 @@ Escopos:
 | `sync:executar` | `POST /sync/item/:itemId` |
 | `revisao:ler` | `GET /revisao/categorias` |
 | `revisao:confirmar` | `POST /revisao/categorias/confirmar` |
+| `saude:ler` | `GET /saude/itens` |
 
 Sem `scope` no pedido, o token nasce com todos; pedir um subconjunto limita o token, e escopo desconhecido retorna `400 invalid_scope`. O webhook da Pluggy (`PLUGGY_WEBHOOK_SECRET`) e a reconciliação agendada (`CRON_SECRET`) têm autenticação própria e não usam OAuth2.
 
@@ -197,6 +198,34 @@ Ressalvas do cron do Supabase: os horários do `pg_cron` são sempre UTC; no pla
 O `vercel.json` também agenda a reconciliação uma vez por dia (`0 9 * * *` UTC, ou seja, entre 06:00 e 06:59 em São Paulo), como rede de segurança caso o job do Supabase pare. No plano Hobby da Vercel, cron jobs rodam no máximo uma vez por dia, em qualquer minuto dentro da hora agendada; uma expressão mais frequente faz o deploy falhar. Chamadas sobrepostas dos dois agendadores são inofensivas: a Pluggy responde `409` e o resultado é `skipped_too_soon`.
 
 A resposta traz o resultado por item (`outcome`): `updated`, `skipped_too_soon`, `pending`, `needs_attention` (MFA ou credenciais — só o usuário resolve, no portal Meu Pluggy) ou `error`. Uma falha em um item não impede os demais, e cada execução é registrada em `webhook_events` com `event_type = 'cron/reconcile'`.
+
+## Saúde dos itens da Pluggy
+
+O estado de cada item é persistido em `pluggy_item_health` (migração `sql/005_item_health.sql`) e alimentado por todas as fontes: reconciliação horária, webhooks da Pluggy (`item/error` inclusive; eventos desconhecidos ficam registrados em `webhook_events` como ignorados, sem tocar o estado) e sync manual. Sem a tabela, tudo continua funcionando como antes — o registro degrada com warning — e só `GET /saude/itens` responde `503` explicando a migração pendente.
+
+A transição para `needs_attention` ou `error` gera um registro distinto em `webhook_events` (`event_type = 'item/health-alert'`) e um log de erro estruturado, **uma única vez por transição**: permanecer no estado só incrementa `falhas_consecutivas`, sem repetir o alerta a cada hora. A volta para `ok` registra `item/health-recovered` e zera o contador.
+
+Consulta (escopo `saude:ler`):
+
+```bash
+curl -s https://SUA-API.vercel.app/saude/itens \
+  -H "Authorization: Bearer <access_token com escopo saude:ler>"
+# {"ok":false,"itens":[{"item_id":"...","status":"needs_attention",
+#   "detalhe":"...","pluggy_status":"WAITING_USER_INPUT",
+#   "ultima_verificacao":"...","ultima_sincronizacao_ok":"...",
+#   "estado_desde":"...","falhas_consecutivas":11,
+#   "acao_recomendada":"Reautenticar o item no portal Meu Pluggy ..."}]}
+```
+
+| Status | Significado | O que fazer |
+| --- | --- | --- |
+| `ok` | Última verificação sincronizou | Nada |
+| `updating` | Coleta em andamento na Pluggy | Aguardar a próxima reconciliação |
+| `needs_attention` | A conexão com o banco pede confirmação/MFA ou as credenciais falharam | Reautenticar o item no portal Meu Pluggy; depois a reconciliação volta a coletar sozinha |
+| `error` | Falha na coleta/sincronização | Verificar o item no portal e os logs; se persistir, reconectar |
+| `desconhecido` | Sem verificação registrada | Aguardar a próxima reconciliação |
+
+Ativação: execute [sql/005_item_health.sql](sql/005_item_health.sql) uma única vez no SQL Editor do Supabase. Além da tabela de saúde, ele atualiza o check de escopos de `oauth_access_tokens` para incluir `saude:ler` (sem isso, emitir token com o escopo novo falha). Nenhuma variável de ambiente nova.
 
 ## Categorização
 

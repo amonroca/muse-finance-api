@@ -1,6 +1,7 @@
 import { supabase } from '../db/supabase';
 import { Category, CnpjCacheEntry, MemoryEntry, Rule, Transaction } from '../types/domain';
 import { OAuthTokenRecord } from '../services/oauth';
+import { ItemHealthRecord } from '../services/item-health';
 
 export interface PageQuery { since: string | null; cursorTime: string | null; cursorId: string | null; limit: number }
 export class FinanceRepository {
@@ -94,5 +95,27 @@ export class FinanceRepository {
   async deleteExpiredOAuthTokens(nowIso: string): Promise<void> {
     const { error } = await supabase().from('oauth_access_tokens').delete().lt('expires_at', nowIso);
     if (error) throw error;
+  }
+
+  // Saúde dos itens da Pluggy (issue #2, sql/005).
+  async getItemHealth(itemId: string): Promise<ItemHealthRecord | null> {
+    const { data, error } = await supabase().from('pluggy_item_health')
+      .select('item_id, status, detalhe, pluggy_status, ultima_verificacao, ultima_sincronizacao_ok, estado_desde, falhas_consecutivas')
+      .eq('item_id', itemId)
+      .maybeSingle();
+    if (error) throw error;
+    return data as ItemHealthRecord | null;
+  }
+  async upsertItemHealth(record: ItemHealthRecord): Promise<void> {
+    const { error } = await supabase().from('pluggy_item_health')
+      .upsert({ ...record, atualizado_em: new Date().toISOString() }, { onConflict: 'item_id' });
+    if (error) throw error;
+  }
+  async listItemHealth(): Promise<ItemHealthRecord[]> {
+    const { data, error } = await supabase().from('pluggy_item_health')
+      .select('item_id, status, detalhe, pluggy_status, ultima_verificacao, ultima_sincronizacao_ok, estado_desde, falhas_consecutivas')
+      .order('item_id');
+    if (error) throw error;
+    return data as ItemHealthRecord[];
   }
 }

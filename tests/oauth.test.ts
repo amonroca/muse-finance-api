@@ -84,7 +84,7 @@ describe('POST /oauth/token', () => {
     expect(response.headers['cache-control']).toContain('no-store');
     expect(response.body.token_type).toBe('Bearer');
     expect(response.body.expires_in).toBe(1800);
-    expect(response.body.scope).toBe('transacoes:ler sync:executar revisao:ler revisao:confirmar');
+    expect(response.body.scope).toBe('transacoes:ler sync:executar revisao:ler revisao:confirmar saude:ler');
     const token = response.body.access_token as string;
     expect(token.startsWith('mfa_')).toBe(true);
     const [record] = [...store.records.values()];
