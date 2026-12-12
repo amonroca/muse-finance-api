@@ -12,7 +12,7 @@ API pessoal (usuário único) que coleta transações bancárias via Pluggy, cat
 ## Contratos que não mudam sem a issue pedir explicitamente
 
 - Formato de resposta de `GET /transacoes` (ordem cronológica, cursor, campos) — há um cliente em produção dependendo dele.
-- Escopos OAuth2 existentes (`transacoes:ler`, `sync:executar`, `revisao:ler`, `revisao:confirmar`, `saude:ler`) e o fluxo de token opaco de 30 minutos.
+- Escopos OAuth2 existentes (`transacoes:ler`, `sync:executar`, `revisao:ler`, `revisao:confirmar`, `saude:ler`, `categorias:corrigir`) e o fluxo de token opaco de 30 minutos. Escopo novo exige migração do check de escopos **antes** do deploy: token sem `scope` nasce com todos e a emissão quebra com 503 se o banco ainda não aceita o escopo novo (issue #17, fase 2a).
 - Categorias do domínio e as regras de exclusão da importação (pagamento de fatura, transferências próprias etc.).
 
 ## Pluggy — itens são do Meu Pluggy

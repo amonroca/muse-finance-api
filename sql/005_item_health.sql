@@ -30,7 +30,9 @@ from anon,
 
 -- Novo escopo OAuth2 saude:ler (GET /saude/itens): o check da migração
 -- 004 limita os escopos graváveis, então ele precisa ser atualizado
--- para tokens com o escopo novo poderem ser emitidos.
+-- para tokens com o escopo novo poderem ser emitidos. O escopo
+-- categorias:corrigir (issue #17) entrou depois, na migração 012, e
+-- já consta aqui para instalações novas nascerem corretas.
 alter table public.oauth_access_tokens
     drop constraint if exists oauth_access_tokens_scopes_check;
 alter table public.oauth_access_tokens
@@ -41,6 +43,7 @@ alter table public.oauth_access_tokens
             'sync:executar',
             'revisao:ler',
             'revisao:confirmar',
-            'saude:ler'
+            'saude:ler',
+            'categorias:corrigir'
         ]::text[]
     );

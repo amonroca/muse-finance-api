@@ -24,6 +24,7 @@ sql/004_oauth_tokens.sql      access tokens OAuth2 opacos, só hash (issue #6)
 sql/009_transaction_tombstones.sql tombstone de exclusões e feed (issue #11)
 sql/010_forma_pagamento_detalhada.sql forma_pagamento detalhada (issue #10)
 sql/011_categoria_manual.sql  proteção de correção manual de categoria (issue #17)
+sql/012_correcao_manual_categoria.sql correção pontual sincronizável (issue #17, fase 2a)
 tests/                       testes automatizados
 ```
 
@@ -67,13 +68,14 @@ Escopos:
 
 | Escopo | Rota |
 | --- | --- |
-| `transacoes:ler` | `GET /transacoes`, `GET /transacoes/excluidas` |
+| `transacoes:ler` | `GET /transacoes`, `GET /transacoes/excluidas`, `GET /transacoes/correcoes-manuais` |
 | `sync:executar` | `POST /sync/item/:itemId` |
 | `revisao:ler` | `GET /revisao/categorias` |
 | `revisao:confirmar` | `POST /revisao/categorias/confirmar` |
 | `saude:ler` | `GET /saude/itens` |
+| `categorias:corrigir` | `POST /transacoes/:id/categoria`, `POST /transacoes/:id/categoria/desfazer` |
 
-Sem `scope` no pedido, o token nasce com todos; pedir um subconjunto limita o token, e escopo desconhecido retorna `400 invalid_scope`. O webhook da Pluggy (`PLUGGY_WEBHOOK_SECRET`) e a reconciliação agendada (`CRON_SECRET`) têm autenticação própria e não usam OAuth2.
+Sem `scope` no pedido, o token nasce com todos; pedir um subconjunto limita o token, e escopo desconhecido retorna `400 invalid_scope`. **Ordem de ativação do escopo novo:** como token sem `scope` nasce com todos, código que conhece um escopo novo antes da migração que o adiciona ao check de `oauth_access_tokens` quebra a emissão sem `scope` com `503` — a migração (a `012`, para `categorias:corrigir`) roda **antes** do merge/deploy. O webhook da Pluggy (`PLUGGY_WEBHOOK_SECRET`) e a reconciliação agendada (`CRON_SECRET`) têm autenticação própria e não usam OAuth2.
 
 ### Configuração
 
@@ -336,11 +338,47 @@ Pagamentos identificados na descrição como fatura de cartão (débito com desc
 
 São três mecanismos diferentes, e não se confundem:
 
-- **Correção manual pontual** — vale só para aquela transação. A linha ganha o marcador `categoria_manual` (+ `categoria_manual_em`, migração [sql/011_categoria_manual.sql](sql/011_categoria_manual.sql)) e o upsert do sync passa a preservar a categoria dela atomicamente no banco, atualizando todo o resto (valor, descrição, forma de pagamento, estabelecimento, payload). Webhook, reconciliação, sync manual e importação não desfazem a correção, e regra ou memória nova também não altera linha protegida. Nesta fase a proteção é estrutural: o endpoint para corrigir uma transação (e sincronizar com o Controle de Gastos) vem na fase seguinte da issue; até lá, marcar é uma operação de banco (`categoria_manual = true` com `categoria_manual_em = now()`, sempre os dois juntos — há check de consistência). Desfazer é limpar os dois campos; a partir daí a linha volta a recategorizar nos syncs. O marcador não é exposto em `GET /transacoes` nesta fase, cujo formato não muda. Correções manuais anteriores à migração não são identificáveis com certeza e não ganham backfill automático: toda linha existente nasce automática.
+- **Correção manual pontual** — vale só para aquela transação. A linha ganha o marcador `categoria_manual` (+ `categoria_manual_em`, migração [sql/011_categoria_manual.sql](sql/011_categoria_manual.sql)) e o upsert do sync passa a preservar a categoria dela atomicamente no banco, atualizando todo o resto (valor, descrição, forma de pagamento, estabelecimento, payload). Webhook, reconciliação, sync manual e importação não desfazem a correção, e regra ou memória nova também não altera linha protegida. Correções manuais anteriores à migração não são identificáveis com certeza e não ganham backfill automático: toda linha existente nasce automática. A correção em si é feita pelos endpoints abaixo (fase 2a); marcar direto no banco continua possível (`categoria_manual = true` com `categoria_manual_em = now()`, sempre os dois juntos — há check de consistência), mas sem fonte registrada o feed nasce sem `categoria_manual_fonte`.
 - **Memória de contraparte** — vale para o grupo (documento ou estabelecimento), confirmada na fila de revisão. Confirmar **não** congela cada transação como manual: as transações seguem a memória conforme a janela de cada sync recategorizar (webhook 45 dias, reconciliação 90 dias, sync manual completo), e uma linha já protegida pontualmente não muda quando a memória muda. Para corrigir o grupo, reconfirme com a categoria certa.
 - **Regra de categorização** — pattern sobre descrição/estabelecimento/etc., criada por SQL em `categorization_rules`. É a camada mais fraca antes do fallback e também não altera linha protegida.
 
-**Ordem de ativação:** execute a migração `011` no SQL Editor do Supabase **antes** do merge/deploy desta fase (o deploy da Vercel é automático). Se a API subir antes, o sync não quebra: sem a função RPC `upsert_muse_transactions`, ele cai para o upsert antigo com um warning e a proteção só passa a valer depois da migração. A migração é idempotente e pode ser executada novamente.
+**Ordem de ativação:** execute as migrações `011` e `012` no SQL Editor do Supabase **antes** do merge/deploy (o deploy da Vercel é automático). Na `011`, se a API subir antes, o sync não quebra: sem a função RPC `upsert_muse_transactions`, ele cai para o upsert antigo com um warning e a proteção só passa a valer depois da migração. Na `012` a ordem é obrigatória: ela adiciona o escopo `categorias:corrigir` ao check de `oauth_access_tokens`, e token emitido sem `scope` nasce com todos os escopos — código novo antes da migração quebra essa emissão com `503`. As migrações são idempotentes e podem ser executadas novamente.
+
+#### Endpoints de correção (fase 2a)
+
+```sh
+# Corrigir a categoria de uma transação (escopo categorias:corrigir).
+# fonte é opcional: api (padrão) ou app, para a sincronização ignorar
+# o próprio eco no feed.
+curl -X POST "https://SEU-DOMINIO/transacoes/pluggy-tx-.../categoria" \
+  -H "Authorization: Bearer <access_token com escopo categorias:corrigir>" \
+  -H "Content-Type: application/json" \
+  -d '{"categoria":"Mercado","fonte":"app"}'
+# {"ok":true,"transacao":{"id":"pluggy-tx-...","categoria":"Mercado",
+#   "categoria_manual":true,"categoria_manual_em":"2026-12-12T19:00:00.000-03:00"}}
+
+# Desfazer a proteção: a categoria atual fica até o próximo
+# sync/reclassify recategorizar. Corpo opcional {"fonte":"app"}.
+curl -X POST "https://SEU-DOMINIO/transacoes/pluggy-tx-.../categoria/desfazer" \
+  -H "Authorization: Bearer <access_token com escopo categorias:corrigir>" \
+  -H "Content-Type: application/json" -d '{}'
+```
+
+Regras: categoria fora do enum de 22 é `400` (validação exata, sem normalização — `mercado` não vira `Mercado`); transação inexistente é `404`; excluída (tombstone) e pagamento de fatura são `409` — fatura fica acima do manual, qualquer que seja a categoria pedida, inclusive `Excluir`, para não contar duas vezes e não gravar marcador em fatura. Entrar em `Excluir` manualmente fora de fatura é permitido (transferência própria etc.). Repetir a mesma correção é no-op sem renovar o timestamp, e desfazer linha já automática também é no-op, então retry do cliente não gera evento. Sem as migrações `011`/`012`, a escrita responde `503` e não grava nada — nunca categoria sem marcador. Só correção manual sincroniza com o cliente: recategorização automática nova não desce sozinha para lançamento já importado.
+
+O marcador é exposto em `GET /transacoes` como `categoria_manual`/`categoria_manual_em` (campo aditivo, `false`/`null` em banco pré-`011`), e os eventos vão pelo feed próprio, para correção em transação antiga chegar ao cliente sem depender da janela de sync:
+
+```sh
+curl "https://SEU-DOMINIO/transacoes/correcoes-manuais?desde=2026-12-12T00%3A00%3A00-03%3A00&limite=100" \
+  -H "Authorization: Bearer <access_token com escopo transacoes:ler>"
+# {"correcoes":[{"id":"pluggy-tx-...","categoria":"Mercado",
+#   "categoria_manual":true,"categoria_manual_em":"2026-12-12T19:00:00.000-03:00",
+#   "categoria_manual_desfeita_em":null,"categoria_manual_fonte":"app",
+#   "data_hora":"2026-12-09T12:34:00.000-03:00","descricao":"...",
+#   "valor_centavos":1000,"tipo":"debito"}]}
+```
+
+Mesma semântica do feed de exclusões: `desde` inclusivo sobre o instante do evento mais recente (o maior entre `categoria_manual_em` e `categoria_manual_desfeita_em` — o desfazer é retido justamente para o feed enxergá-lo), ordem por esse instante e pelo `id`, `limite` de 1 a 500. Sem a migração `012`, o feed responde `503` explicando. Se uma linha protegida virar fatura num sync (descrição mudou), o upsert grava `Excluir`, limpa o marcador e registra o desfazer com fonte `api`, para o cliente remover o lançamento pelo feed.
 
 A categoria dos demais débitos é decidida em camadas por contraparte (issue #9), nesta ordem — a correção manual pontual protegida fica acima de todas, pela preservação no upsert:
 

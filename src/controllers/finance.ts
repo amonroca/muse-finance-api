@@ -8,6 +8,7 @@ import { ContaIgnorada } from '../services/pluggy';
 import { ReviewService } from '../services/review';
 import { ItemHealthService } from '../services/item-health';
 import { OAuthError, OAuthService, TokenRateLimiter } from '../services/oauth';
+import { CategoriaManualService, CorrecaoManualError } from '../services/categoria-manual';
 import { categories } from '../types/domain';
 import { saoPauloTime } from '../mappers/transaction';
 
@@ -31,6 +32,7 @@ const NEEDS_ATTENTION_HINT = /login|mfa|credential|waiting_user_input|user_input
 export class FinanceController {
   private readonly review: ReviewService;
   private readonly health: ItemHealthService;
+  private readonly categoriaManual: CategoriaManualService;
   private readonly tokenRateLimiter = new TokenRateLimiter();
   /**
    * Dedup de webhook concorrente por item (issue #4), apenas nesta instância:
@@ -49,6 +51,7 @@ export class FinanceController {
   ) {
     this.review = new ReviewService(repository);
     this.health = new ItemHealthService(repository);
+    this.categoriaManual = new CategoriaManualService(repository, agora);
   }
   /**
    * Emissão de access_token OAuth2 (issue #6): fluxo client credentials.
@@ -168,6 +171,85 @@ export class FinanceController {
     } catch (error) {
       console.error('Feed de exclusões indisponível (migração 009 aplicada?)', error instanceof Error ? error.message : 'erro desconhecido');
       response.status(503).json({ erro: { codigo: 'temporarily_unavailable', mensagem: 'Feed de exclusões indisponível; verifique a migração 009 no Supabase.' } });
+    }
+  };
+  /**
+   * Correção pontual de categoria (issue #17, fase 2a), escopo
+   * `categorias:corrigir`. Categoria fora do enum de 22 é 400
+   * (validação exata, sem normalização); inexistente 404; excluída e
+   * pagamento de fatura 409; sem as migrações 011/012, 503 sem gravar
+   * nada. Repetir a mesma correção é no-op sem renovar o timestamp.
+   */
+  correctCategory: RequestHandler = async (request, response, next) => {
+    const body = z.object({
+      categoria: z.enum(categories),
+      fonte: z.enum(['api', 'app']).optional()
+    }).safeParse(request.body);
+    const id = z.string().min(1).max(256).safeParse(request.params.id);
+    if (!body.success || !id.success) { next(new BadRequest('Payload inválido')); return; }
+    try {
+      const transacao = await this.categoriaManual.corrigir(
+        id.data, body.data.categoria, body.data.fonte ?? 'api'
+      );
+      response.json({ ok: true, transacao: estadoResposta(transacao) });
+    } catch (error) { responderCorrecaoManual(error, response, next); }
+  };
+  /**
+   * Desfaz a proteção manual (issue #17, fase 2a): a categoria atual
+   * fica até o próximo sync/reclassify recategorizar. No-op se já
+   * automática. Corpo opcional `{ fonte }`, padrão `api`.
+   */
+  undoCategoryCorrection: RequestHandler = async (request, response, next) => {
+    const body = z.object({
+      fonte: z.enum(['api', 'app']).optional()
+    }).safeParse(request.body ?? {});
+    const id = z.string().min(1).max(256).safeParse(request.params.id);
+    if (!body.success || !id.success) { next(new BadRequest('Payload inválido')); return; }
+    try {
+      const transacao = await this.categoriaManual.desfazer(
+        id.data, body.data.fonte ?? 'api'
+      );
+      response.json({ ok: true, transacao: estadoResposta(transacao) });
+    } catch (error) { responderCorrecaoManual(error, response, next); }
+  };
+  /**
+   * Feed de correções manuais e desfazeres (issue #17, fase 2a),
+   * mesmo escopo e mesma semântica de watermark inclusivo do feed de
+   * exclusões: o instante do evento é o maior entre
+   * categoria_manual_em e categoria_manual_desfeita_em. É assim que
+   * correção em transação antiga chega ao cliente em minutos, sem
+   * depender da janela de sync. Sem a migração 012, 503 explicando.
+   */
+  listManualCorrections: RequestHandler = async (request, response, next) => {
+    const querySchema = z.object({
+      desde: z.string().datetime({ offset: true }).optional(),
+      limite: z.string().regex(/^[1-9]\d*$/).transform(Number).pipe(z.number().int().max(500)).optional()
+    });
+    const parsed = querySchema.safeParse(request.query);
+    if (!parsed.success) { next(new BadRequest('Parâmetros de paginação inválidos')); return; }
+    try {
+      const rows = await this.repository.listManualCorrections(
+        parsed.data.desde ?? null, parsed.data.limite ?? 100
+      );
+      response.json({
+        correcoes: rows.map((row) => ({
+          id: row.id,
+          categoria: row.categoria,
+          categoria_manual: row.categoria_manual,
+          categoria_manual_em: row.categoria_manual_em
+            ? saoPauloTime(row.categoria_manual_em) : null,
+          categoria_manual_desfeita_em: row.categoria_manual_desfeita_em
+            ? saoPauloTime(row.categoria_manual_desfeita_em) : null,
+          categoria_manual_fonte: row.categoria_manual_fonte,
+          data_hora: saoPauloTime(row.data_hora),
+          descricao: row.descricao,
+          valor_centavos: row.valor_centavos,
+          tipo: row.tipo
+        }))
+      });
+    } catch (error) {
+      console.error('Feed de correções manuais indisponível (migração 012 aplicada?)', error instanceof Error ? error.message : 'erro desconhecido');
+      response.status(503).json({ erro: { codigo: 'temporarily_unavailable', mensagem: 'Feed de correções manuais indisponível; verifique a migração 012 no Supabase.' } });
     }
   };
   manualSync: RequestHandler = async (request, response, next) => {
@@ -341,4 +423,35 @@ export class FinanceController {
       response.json({ ok: true, memoria: entry });
     } catch (error) { next(error instanceof z.ZodError ? new BadRequest('Payload inválido') : error); }
   };
+}
+
+/** Estado manual no formato da resposta, instante em America/Sao_Paulo. */
+function estadoResposta(transacao: {
+  id: string;
+  categoria: string;
+  categoria_manual: boolean;
+  categoria_manual_em: string | null;
+}): object {
+  return {
+    id: transacao.id,
+    categoria: transacao.categoria,
+    categoria_manual: transacao.categoria_manual,
+    categoria_manual_em: transacao.categoria_manual_em
+      ? saoPauloTime(transacao.categoria_manual_em) : null
+  };
+}
+
+/** Erro de negócio da correção no envelope padrão; resto sobe. */
+function responderCorrecaoManual(
+  error: unknown,
+  response: Parameters<RequestHandler>[1],
+  next: Parameters<RequestHandler>[2]
+): void {
+  if (error instanceof CorrecaoManualError) {
+    response.status(error.status).json({
+      erro: { codigo: error.codigo, mensagem: error.message }
+    });
+    return;
+  }
+  next(error);
 }

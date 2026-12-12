@@ -6,6 +6,7 @@ import { ContaIgnorada, PluggyClient } from './pluggy';
 import { ExchangeRateService } from './exchange-rate';
 import { BrasilApiClient } from './cnae';
 import { LayeredCategorizer } from './layered-categorization';
+import { isCardBillPayment } from './categorization';
 
 /**
  * Janelas de sincronização (issue #4): o webhook processa dentro do request
@@ -119,8 +120,11 @@ export class SyncService {
             // Issue #17: categoria manual é preservada no upsert, então
             // divergir dela não é atualização — sem isso, toda sync
             // contaria a linha protegida como atualizada para sempre.
+            // Exceção (fase 2a): fatura fica acima do manual e o
+            // upsert grava Excluir limpando o marcador — isso é
+            // atualização de verdade.
             else if (sameTransaction(
-              previous.categoria_manual
+              previous.categoria_manual && !isCardBillPayment(transaction)
                 ? { ...transaction, categoria: previous.categoria }
                 : transaction,
               previous

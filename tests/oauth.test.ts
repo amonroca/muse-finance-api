@@ -84,7 +84,7 @@ describe('POST /oauth/token', () => {
     expect(response.headers['cache-control']).toContain('no-store');
     expect(response.body.token_type).toBe('Bearer');
     expect(response.body.expires_in).toBe(1800);
-    expect(response.body.scope).toBe('transacoes:ler sync:executar revisao:ler revisao:confirmar saude:ler');
+    expect(response.body.scope).toBe('transacoes:ler sync:executar revisao:ler revisao:confirmar saude:ler categorias:corrigir');
     const token = response.body.access_token as string;
     expect(token.startsWith('mfa_')).toBe(true);
     const [record] = [...store.records.values()];
@@ -193,6 +193,12 @@ describe('POST /oauth/token', () => {
     expect(wrongScope.status).toBe(400);
     expect(wrongScope.body.erro.codigo).toBe('invalid_scope');
     expect(store.records.size).toBe(0);
+
+    // Escopo de correção pontual (issue #17, fase 2a) emite sozinho.
+    const corrigir = await request(app).post('/oauth/token').type('form')
+      .send({ grant_type: 'client_credentials', client_id: CLIENT_ID, client_secret: CLIENT_SECRET, scope: 'categorias:corrigir' });
+    expect(corrigir.status).toBe(200);
+    expect(corrigir.body.scope).toBe('categorias:corrigir');
   });
 
   it('falha fechada sem variáveis configuradas', async () => {
