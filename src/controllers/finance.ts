@@ -24,10 +24,15 @@ export class FinanceController {
   }
   /**
    * Emissão de access_token OAuth2 (issue #6): fluxo client credentials.
-   * Aceita as credenciais no corpo (form-urlencoded padrão OAuth2 ou JSON)
-   * ou no cabeçalho Authorization: Basic. Erros seguem o formato OAuth2
+   * Aceita as credenciais no corpo (form-urlencoded padrão OAuth2 ou JSON),
+   * no cabeçalho Authorization: Basic ou com o client_secret no cabeçalho
+   * X-Client-Secret (client_id/grant_type/scope no corpo) — forma para o
+   * cofre seguro do Muse, que guarda um único segredo e o injeta num
+   * cabeçalho. Precedência do secret: X-Client-Secret > Basic > corpo;
+   * secret presente em mais de um lugar nunca é combinado, o de maior
+   * precedência é o único verificado. Erros seguem o formato OAuth2
    * (error/error_description); tentativas falhas repetidas do mesmo IP
-   * são limitadas (429 + Retry-After).
+   * são limitadas (429 + Retry-After), qualquer que seja a forma usada.
    */
   oauthToken: RequestHandler = async (request, response, next) => {
     try {
@@ -64,13 +69,20 @@ export class FinanceController {
           basicAuth = true;
         }
       }
+      // X-Client-Secret tem precedência sobre Basic e corpo: se presente
+      // (não vazio), é o único secret verificado. O client_id continua
+      // vindo do corpo (ou do Basic, se enviado).
+      const headerSecret = request.header('X-Client-Secret');
+      const headerAuth = typeof headerSecret === 'string' && headerSecret.length > 0;
+      if (headerAuth) clientSecret = headerSecret;
       try {
         const issued = await this.oauth.issueToken({
           grantType: text(body.grant_type),
           clientId,
           clientSecret,
           scope: text(body.scope),
-          basicAuth
+          basicAuth,
+          headerAuth
         });
         response.json(issued);
       } catch (error) {

@@ -106,6 +106,70 @@ describe('POST /oauth/token', () => {
     expect(basic.status).toBe(200);
   });
 
+  it('aceita client_secret no cabeçalho X-Client-Secret, com client_id no corpo', async () => {
+    const response = await request(app).post('/oauth/token')
+      .set('X-Client-Secret', CLIENT_SECRET)
+      .type('form')
+      .send({ grant_type: 'client_credentials', client_id: CLIENT_ID, scope: 'transacoes:ler' });
+    expect(response.status).toBe(200);
+    expect(response.body.token_type).toBe('Bearer');
+    expect(response.body.expires_in).toBe(1800);
+    expect(response.body.scope).toBe('transacoes:ler');
+    expect(store.records.size).toBe(1);
+  });
+
+  it('X-Client-Secret tem precedência: secret do corpo é ignorado', async () => {
+    // Cabeçalho certo + corpo errado: emite (o corpo não é verificado).
+    const headerWins = await request(app).post('/oauth/token')
+      .set('X-Client-Secret', CLIENT_SECRET)
+      .type('form')
+      .send({ grant_type: 'client_credentials', client_id: CLIENT_ID, client_secret: 'errado' });
+    expect(headerWins.status).toBe(200);
+
+    // Cabeçalho errado + corpo certo: recusa (não combina as duas fontes).
+    const headerWrong = await request(app).post('/oauth/token')
+      .set('X-Client-Secret', 'errado')
+      .type('form')
+      .send({ grant_type: 'client_credentials', client_id: CLIENT_ID, client_secret: CLIENT_SECRET });
+    expect(headerWrong.status).toBe(401);
+    expect(headerWrong.body.error).toBe('invalid_client');
+    expect(store.records.size).toBe(1);
+  });
+
+  it('rejeita X-Client-Secret errado e sem client_id explícito', async () => {
+    const wrongSecret = await request(app).post('/oauth/token')
+      .set('X-Client-Secret', 'errado')
+      .type('form')
+      .send({ grant_type: 'client_credentials', client_id: CLIENT_ID });
+    expect(wrongSecret.status).toBe(401);
+    expect(wrongSecret.body.error).toBe('invalid_client');
+
+    const missingClientId = await request(app).post('/oauth/token')
+      .set('X-Client-Secret', CLIENT_SECRET)
+      .type('form')
+      .send({ grant_type: 'client_credentials' });
+    expect(missingClientId.status).toBe(400);
+    expect(missingClientId.body.error).toBe('invalid_request');
+    expect(store.records.size).toBe(0);
+  });
+
+  it('falhas via X-Client-Secret contam no rate limiting', async () => {
+    for (let attempt = 0; attempt < 10; attempt++) {
+      const response = await request(app).post('/oauth/token')
+        .set('X-Client-Secret', 'errado')
+        .type('form')
+        .send({ grant_type: 'client_credentials', client_id: CLIENT_ID });
+      expect(response.status).toBe(401);
+    }
+    const blocked = await request(app).post('/oauth/token')
+      .set('X-Client-Secret', CLIENT_SECRET)
+      .type('form')
+      .send({ grant_type: 'client_credentials', client_id: CLIENT_ID });
+    expect(blocked.status).toBe(429);
+    expect(blocked.headers['retry-after']).toBeTruthy();
+    expect(store.records.size).toBe(0);
+  });
+
   it('rejeita credencial errada, grant inválido e escopo não permitido', async () => {
     const wrongSecret = await request(app).post('/oauth/token').type('form')
       .send({ grant_type: 'client_credentials', client_id: CLIENT_ID, client_secret: 'errado' });
