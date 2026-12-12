@@ -29,7 +29,7 @@ tests/                       testes automatizados
 1. Crie um projeto no [Supabase](https://supabase.com/dashboard) e aguarde seu provisionamento.
 2. No SQL Editor, execute integralmente [sql/001_init.sql](sql/001_init.sql). Ele cria `transactions`, `categorization_rules` e `webhook_events`, seus índices, validações, trigger e função de paginação. Use-o em um banco novo: `CREATE TABLE IF NOT EXISTS` não migra tabelas preexistentes.
 3. Em Project Settings / API, copie a URL e a chave **secret** para `SUPABASE_URL` e `SUPABASE_SECRET_KEY`. `SUPABASE_SERVICE_ROLE_KEY` continua aceito como fallback legado. Chaves secretas contornam RLS: mantenha-as exclusivamente no servidor e nunca as exponha no Muse ou no Git.
-4. As tabelas possuem RLS habilitado, sem políticas públicas, e não concedem acesso a `anon`/`authenticated`. A API usa a service role. Os dados brutos e os logs podem conter informações financeiras sensíveis: limite acesso, retenção e backups conforme sua política de segurança.
+4. As tabelas possuem RLS habilitado, sem políticas públicas, e não concedem acesso a `anon`/`authenticated`. A API usa a service role. Os dados brutos e os logs podem conter informações financeiras sensíveis: limite o acesso e proteja os backups. Veja [Retenção de dados](#retenção-de-dados-issue-14).
 
 `transactions` usa o ID da Pluggy prefixado com `pluggy-tx-` como chave estável, `BIGINT` para centavos e `(data_hora, id)` para ordenação e cursor. São aceitos somente valores não negativos de até `Number.MAX_SAFE_INTEGER` centavos para garantir representação exata no JSON. O tipo indica entrada ou saída. `updated_at` é atualizado em cada upsert.
 
@@ -208,6 +208,26 @@ A resposta traz o resultado por item (`outcome`): `updated`, `skipped_too_soon`,
 Cada item sincronizado com sucesso também inclui `contas_ignoradas` no mesmo formato do sync manual; para itens não sincronizados ou com falha o campo é `null`, não uma contagem zero.
 
 **Itens Meu Pluggy** (issue #31): conexões criadas dentro do Meu Pluggy não aceitam update via API — o `PATCH /items/{id}` responde `400 MEU_PLUGGY_ITEM_UPDATE_NOT_ALLOWED`. O Meu Pluggy atualiza as conexões originais automaticamente a cada 24 horas (ou manualmente no portal) e o item na API apenas reflete. Para esses itens, a reconciliação não força update nem gera alerta: o resultado é `managed_externally` e ela apenas sincroniza as transações que já estiverem disponíveis — é essa coleta horária que traz o que o portal atualizou. Se o item refletir um erro de login/MFA de verdade, o resultado continua sendo `needs_attention`.
+
+## Retenção de dados (issue #14)
+
+Execute integralmente [sql/008_data_retention.sql](sql/008_data_retention.sql) no SQL Editor do Supabase, após `sql/001_init.sql`. A migração habilita `pg_cron` e agenda `finance-api-data-retention` diariamente às 03:30 UTC; pode ser executada novamente sem duplicar o job. Até a migração ser aplicada, não há expurgo automático.
+
+Em cada execução, transações com `created_at` há **mais de 90 dias** têm somente `raw_payload` anulado; eventos de `webhook_events` com `created_at` há mais de 90 dias são removidos, inclusive reconciliações e alertas de saúde. O limite exato de 90 dias não é removido. Transações e campos normalizados permanecem; o trigger existente atualiza `updated_at` quando o payload é anulado. O estado atual em `pluggy_item_health` não é apagado. Dados de contraparte disponíveis apenas no payload antigo deixam de estar disponíveis para a fila de revisão de categorias.
+
+Uma sincronização pode gravar novamente o payload de uma transação antiga; ele será anulado na próxima limpeza. O prazo é verificado diariamente, não em tempo real. O job também para quando o projeto Supabase está pausado e volta a executar no próximo horário após a retomada. A política não apaga dados de backups.
+
+Para executar a limpeza manualmente, com o mesmo usuário que aplicou a migração, ou verificar o agendamento e o estado das execuções, use o SQL Editor:
+
+```sql
+select public.purge_expired_payloads();
+select jobid, jobname, schedule, active from cron.job where jobname = 'finance-api-data-retention';
+select status, start_time, end_time from cron.job_run_details
+where jobid = (select jobid from cron.job where jobname = 'finance-api-data-retention')
+order by start_time desc limit 10;
+```
+
+Cada limpeza registra no log do PostgreSQL somente as contagens de payloads anulados e eventos removidos, sem conteúdo ou identificadores. As retenções dos logs da plataforma são independentes desta política. A função não concede execução a `public`, `anon` ou `authenticated`.
 
 ## Saúde dos itens da Pluggy
 
