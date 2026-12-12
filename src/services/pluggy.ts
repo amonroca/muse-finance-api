@@ -5,6 +5,22 @@ import { accountSchema, Account } from '../mappers/transaction';
 const baseUrl = 'https://api.pluggy.ai';
 const pageSchema = z.object({ results: z.array(accountSchema), totalPages: z.number().int().nonnegative() });
 const transactionPageSchema = z.object({ results: z.array(z.unknown()), next: z.string().nullable() });
+const itemStatusSchema = z.object({
+  id: z.string(),
+  status: z.string(),
+  executionStatus: z.string().optional(),
+  error: z.object({ code: z.string(), message: z.string() }).nullable().optional()
+}).passthrough();
+
+export type PluggyItemStatus = z.infer<typeof itemStatusSchema>;
+
+/** Erro de uma chamada à Pluggy, com o status HTTP e o código de erro da Pluggy quando houver. */
+export class PluggyError extends Error {
+  constructor(readonly status: number, readonly code: string | null, message: string) {
+    super(message);
+    this.name = 'PluggyError';
+  }
+}
 
 export class PluggyClient {
   private apiKey: string | undefined;
@@ -19,12 +35,39 @@ export class PluggyClient {
     this.expiresAt = Date.now() + 110 * 60 * 1000;
     return payload.apiKey;
   }
-  private async get(path: string, retry = true): Promise<unknown> {
+  private async request(path: string, init: { method?: string; body?: unknown } = {}, retry = true): Promise<unknown> {
     const key = await this.authenticate();
-    const response = await fetch(`${baseUrl}${path}`, { headers: { 'X-API-KEY': key }, signal: AbortSignal.timeout(30000) });
-    if (response.status === 401 && retry) { this.apiKey = undefined; return this.get(path, false); }
-    if (!response.ok) throw new Error(`Pluggy request failed (${response.status})`);
+    const response = await fetch(`${baseUrl}${path}`, {
+      method: init.method ?? 'GET',
+      headers: { 'X-API-KEY': key, ...(init.body !== undefined ? { 'Content-Type': 'application/json' } : {}) },
+      body: init.body !== undefined ? JSON.stringify(init.body) : undefined,
+      signal: AbortSignal.timeout(30000)
+    });
+    if (response.status === 401 && retry) { this.apiKey = undefined; return this.request(path, init, false); }
+    if (!response.ok) {
+      const payload = await response.json().catch(() => null) as { code?: unknown; message?: unknown } | null;
+      const code = typeof payload?.code === 'string' ? payload.code : null;
+      const detail = typeof payload?.message === 'string' ? `: ${payload.message}` : '';
+      throw new PluggyError(response.status, code, `Pluggy request failed (${response.status}${code ? ` ${code}` : ''})${detail}`);
+    }
     return response.json();
+  }
+  private async get(path: string): Promise<unknown> {
+    return this.request(path);
+  }
+  /** Status atual do item (UPDATED, UPDATING, WAITING_USER_INPUT, LOGIN_ERROR, OUTDATED...). */
+  async itemStatus(itemId: string): Promise<PluggyItemStatus> {
+    return itemStatusSchema.parse(await this.get(`/items/${encodeURIComponent(itemId)}`));
+  }
+  /**
+   * Pede à Pluggy uma nova coleta do item usando as credenciais armazenadas
+   * (PATCH /items/{id} com corpo vazio). É o equivalente via API da
+   * sincronização manual no portal Meu Pluggy. Pode responder 409
+   * (CLIENT_IS_UPDATING_BEFORE_ALLOWED_FREQUENCY) se o intervalo mínimo entre
+   * atualizações ainda não passou, ou 400 quando um parâmetro de MFA é exigido.
+   */
+  async requestItemUpdate(itemId: string): Promise<PluggyItemStatus> {
+    return itemStatusSchema.parse(await this.request(`/items/${encodeURIComponent(itemId)}`, { method: 'PATCH', body: {} }));
   }
   async assertItem(itemId: string): Promise<void> {
     const item = z.object({ id: z.string(), connector: z.object({ id: z.union([z.number(), z.string()]) }) }).parse(await this.get(`/items/${encodeURIComponent(itemId)}`));

@@ -2,13 +2,18 @@ import { RequestHandler } from 'express';
 import { z } from 'zod';
 import { FinanceRepository } from '../repositories/finance';
 import { BadRequest, pageResponse, parsePageQuery } from '../services/pagination';
+import { configuredItemIds, ReconcileService } from '../services/reconcile';
 import { SyncService } from '../services/sync';
 
 const webhookSchema = z.object({ event: z.string().min(1).max(100), itemId: z.string().min(1).max(256).optional(), clientId: z.string().optional() }).passthrough();
 const relevantEvents = new Set(['item/created', 'item/updated', 'transactions/created', 'transactions/updated']);
 
 export class FinanceController {
-  constructor(private readonly repository: FinanceRepository, private readonly sync: SyncService) {}
+  constructor(
+    private readonly repository: FinanceRepository,
+    private readonly sync: SyncService,
+    private readonly reconcileService?: ReconcileService
+  ) {}
   list: RequestHandler = async (request, response, next) => {
     try {
       const query = parsePageQuery(request.query);
@@ -23,6 +28,30 @@ export class FinanceController {
       const total = await this.sync.syncItem(itemId);
       response.json({ item_id: itemId, transacoes_processadas: total });
     } catch (error) { next(error instanceof z.ZodError ? new BadRequest('itemId inválido') : error); }
+  };
+  /**
+   * Reconciliação agendada (issue #1): pede a atualização dos itens
+   * configurados em PLUGGY_ITEM_IDS à Pluggy e sincroniza as transações.
+   * Chamado pelo cron do Supabase (pg_cron + pg_net, de hora em hora) e
+   * pelo cron diário da Vercel como redundância (GET/POST),
+   * sempre com Authorization: Bearer <CRON_SECRET>. Falhas por item vão no
+   * corpo da resposta; 503 indica configuração ausente.
+   */
+  reconcile: RequestHandler = async (_request, response, next) => {
+    try {
+      if (!this.reconcileService) { response.status(503).json({ error: 'Reconciliação não configurada' }); return; }
+      const itemIds = configuredItemIds();
+      if (itemIds.length === 0) {
+        console.error('PLUGGY_ITEM_IDS não configurado; reconciliação ignorada');
+        response.status(503).json({ error: 'PLUGGY_ITEM_IDS não configurado' });
+        return;
+      }
+      const logId = await this.repository.log('cron/reconcile', null, { item_ids: itemIds }).catch(() => null);
+      const results = await this.reconcileService.reconcile(itemIds);
+      const failed = results.some((result) => result.outcome === 'error');
+      if (logId !== null) await this.repository.logStatus(logId, failed ? 'failed' : 'completed').catch(() => undefined);
+      response.json({ ok: !failed, itens: results });
+    } catch (error) { next(error); }
   };
   webhook: RequestHandler = async (request, response, next) => {
     try {
