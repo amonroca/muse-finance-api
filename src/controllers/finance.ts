@@ -3,12 +3,17 @@ import { z } from 'zod';
 import { FinanceRepository } from '../repositories/finance';
 import { BadRequest, pageResponse, parsePageQuery } from '../services/pagination';
 import { SyncService } from '../services/sync';
+import { ReviewService } from '../services/review';
+import { categories } from '../types/domain';
 
 const webhookSchema = z.object({ event: z.string().min(1).max(100), itemId: z.string().min(1).max(256).optional(), clientId: z.string().optional() }).passthrough();
 const relevantEvents = new Set(['item/created', 'item/updated', 'transactions/created', 'transactions/updated']);
 
 export class FinanceController {
-  constructor(private readonly repository: FinanceRepository, private readonly sync: SyncService) {}
+  private readonly review: ReviewService;
+  constructor(private readonly repository: FinanceRepository, private readonly sync: SyncService) {
+    this.review = new ReviewService(repository);
+  }
   list: RequestHandler = async (request, response, next) => {
     try {
       const query = parsePageQuery(request.query);
@@ -42,5 +47,22 @@ export class FinanceController {
       }
       response.status(200).json({ ok: true });
     } catch (error) { next(error); }
+  };
+  reviewPending: RequestHandler = async (_request, response, next) => {
+    try {
+      response.json({ pendentes: await this.review.pending() });
+    } catch (error) { next(error); }
+  };
+  reviewConfirm: RequestHandler = async (request, response, next) => {
+    try {
+      const body = z.object({
+        chave_tipo: z.enum(['documento', 'estabelecimento']),
+        chave: z.string().min(1).max(200),
+        categoria: z.enum(categories),
+        nome_exibicao: z.string().max(200).nullish()
+      }).parse(request.body);
+      const entry = await this.review.confirm(body);
+      response.json({ ok: true, memoria: entry });
+    } catch (error) { next(error instanceof z.ZodError ? new BadRequest('Payload inválido') : error); }
   };
 }

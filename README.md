@@ -18,6 +18,8 @@ src/routes/                  rotas
 src/services/                Pluggy, sincronização e categorização
 src/types/                   tipos do domínio
 sql/001_init.sql             tabelas, índices, trigger e função de paginação
+sql/002_expand_categories.sql categorias expandidas
+sql/003_counterparty_categorization.sql memória de contraparte e cache de CNPJ (issue #9)
 tests/                       testes automatizados
 ```
 
@@ -75,16 +77,55 @@ curl -X POST "https://SEU-DOMINIO/sync/item/ITEM_UUID" -H "Authorization: Bearer
 
 ## Categorização
 
-Regras ativas em `categorization_rules` são avaliadas em ordem de `priority` crescente e depois `id`. `match_field` aceita `descricao`, `estabelecimento`, `origem`, `tipo` ou `keyword` (descrição e estabelecimento); `match_type` aceita `contains`, `equals` ou `starts_with`. A comparação ignora caixa e acentos. Antes das regras do banco, a API aplica exclusões e categorias fixas sugeridas para o MeuPluggy. Em seguida são consultadas subcategoria, categoria e categoria do estabelecimento retornadas pela Pluggy; valores desconhecidos tornam-se `Outros`. O banco aceita as categorias existentes e as categorias `Excluir`, `Aluguel`, `Escola`, `Dízimo`, `Gás`, `Transporte escolar`, `Faculdade`, `Telefone`, `Assinaturas` e `Jogos`.
+A categoria de cada débito é decidida em camadas por contraparte (issue #9), nesta ordem:
 
-Exemplo no SQL Editor:
+1. **Memória por documento** — CPF/CNPJ do recebedor (`paymentData.receiver.documentNumber`, validado pelo dígito verificador) já confirmado uma vez em `counterparty_memory` decide para sempre, independente da descrição. Cobre bem Pix e boleto.
+2. **Sugestão por CNAE** — para CNPJ novo, a API consulta a [BrasilAPI](https://brasilapi.com.br) (dados abertos da Receita, sem chave) e sugere a categoria pelo CNAE principal (mapa inicial em `src/services/cnae.ts`: supermercado/atacado alimentício → `Mercado`, posto → `Combustível`, farmácia → `Farmácia`, restaurante → `Restaurante`, escola → `Educação` etc.; CNAEs ambíguos como banco e imobiliária não geram sugestão). Cada CNPJ é consultado **uma única vez** e fica em `cnpj_cache` para sempre, inclusive o resultado negativo. A sugestão é aplicada de imediato, mas nasce **não confirmada** na memória e aparece na fila de revisão até ser confirmada ou corrigida; a correção vira memória manual e prevalece. Falha transitória da BrasilAPI não é cacheada nem quebra a sincronização — a próxima camada decide e a consulta é refeita na próxima sync. Há um orçamento de consultas por sincronização para caber no limite da função serverless.
+3. **Memória por estabelecimento** — `merchant.name` normalizado (sem acentos/caixa/pontuação, sem prefixo de adquirente, sufixo societário ou código de loja) confirmado uma vez decide para sempre. É a camada das compras de cartão/débito, cujo payload não traz documento da loja.
+4. **Fallback** — comportamento anterior: exclusões e categorias fixas por descrição, regras ativas de `categorization_rules` em ordem de `priority`/`id` (`match_field` aceita `descricao`, `estabelecimento`, `origem`, `tipo` ou `keyword`; `match_type` aceita `contains`, `equals` ou `starts_with`; comparação sem caixa e acentos) e, por fim, subcategoria/categoria/categoria do estabelecimento da Pluggy. Desconhecidos tornam-se `Outros`.
+
+Créditos não usam as camadas 1–3 (o recebedor é o próprio usuário). Sem as tabelas da migração `003`, a API degrada para o fallback com warning no log — o deploy pode preceder a migração.
+
+### Migração e reclassificação do histórico
+
+1. No SQL Editor do Supabase, execute [sql/003_counterparty_categorization.sql](sql/003_counterparty_categorization.sql) uma única vez. Ele cria `counterparty_memory` e `cnpj_cache`, com RLS habilitado e sem acesso para `anon`/`authenticated`, no mesmo padrão das demais tabelas.
+2. Opcionalmente, reclassifique o histórico a partir do `raw_payload` já salvo, sem reconsultar a Pluggy. O script é idempotente e, por padrão, só reporta (dry-run) quantas transações mudariam de categoria, por camada e por transição:
+
+```sh
+npm run reclassify                 # dry-run
+npm run reclassify -- --apply      # grava as mudanças
+npm run reclassify -- --sem-brasilapi   # usa só o cache de CNPJ existente
+```
+
+Confirmações feitas na fila de revisão também valem para o histórico na próxima sincronização, que recategoriza tudo; o script é só para aplicar de imediato e enxergar o impacto antes.
+
+### Fila de revisão
+
+Com o mesmo Bearer token de `/transacoes`:
+
+```sh
+# O que precisa de decisão: desconhecidos em Outros agrupados por
+# contraparte (com sugestão de CNAE quando houver) e sugestões de CNAE
+# aplicadas aguardando confirmação.
+curl "https://SEU-DOMINIO/revisao/categorias" -H "Authorization: Bearer SEU_TOKEN"
+
+# Confirmar (ou corrigir) a categoria de uma contraparte.
+curl -X POST "https://SEU-DOMINIO/revisao/categorias/confirmar" \
+  -H "Authorization: Bearer SEU_TOKEN" -H "Content-Type: application/json" \
+  -d '{"chave_tipo":"documento","chave":"52998224725","categoria":"Transporte escolar","nome_exibicao":"Ariana"}'
+curl -X POST "https://SEU-DOMINIO/revisao/categorias/confirmar" \
+  -H "Authorization: Bearer SEU_TOKEN" -H "Content-Type: application/json" \
+  -d '{"chave_tipo":"estabelecimento","chave":"Farmácia Central","categoria":"Farmácia"}'
+```
+
+`chave_tipo` aceita `documento` (CPF/CNPJ, com ou sem formatação) ou `estabelecimento` (nome como aparece na transação; a normalização é feita no servidor). Grupos só por descrição aparecem na fila com `confirmavel: false` — para eles, crie uma regra em `categorization_rules`:
 
 ```sql
 insert into public.categorization_rules (priority, match_field, match_type, pattern, target_category)
 values (10, 'keyword', 'contains', 'padaria', 'Mercado');
 ```
 
-Mudanças em regras são aplicadas na próxima sincronização; elas não recategorizam registros anteriores automaticamente. Contas bancárias sem método reconhecido usam `debito`, cartões usam `cartao`, e o tipo de movimento vem de `type` da Pluggy. Não há cálculos de fechamento de fatura, ciclo salarial ou metas.
+Contas bancárias sem método reconhecido usam `debito`, cartões usam `cartao`, e o tipo de movimento vem de `type` da Pluggy. Não há cálculos de fechamento de fatura, ciclo salarial ou metas.
 
 ## Polling de transações
 

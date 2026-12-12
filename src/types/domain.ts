@@ -32,3 +32,29 @@ export interface Transaction {
   parcela_total: number | null;
   raw_payload: unknown;
 }
+/** Categorização em camadas por contraparte (issue #9). */
+export type CounterpartyKeyType = 'documento' | 'estabelecimento';
+export type DocumentKind = 'cpf' | 'cnpj';
+export type MemorySource = 'manual' | 'cnae_sugestao';
+export type CategorizationLayer = 'documento' | 'cnae' | 'estabelecimento' | 'fallback';
+
+export interface MemoryEntry {
+  key_type: CounterpartyKeyType;
+  /** Documento só com dígitos, ou nome do estabelecimento normalizado. */
+  key: string;
+  document_kind: DocumentKind | null;
+  display_name: string | null;
+  category: Category;
+  source: MemorySource;
+  /** Sugestões de CNAE nascem não confirmadas e aparecem na fila de revisão. */
+  confirmed: boolean;
+}
+
+export interface CnpjCacheEntry {
+  cnpj: string;
+  razao_social: string | null;
+  nome_fantasia: string | null;
+  cnae_fiscal: number | null;
+  cnae_descricao: string | null;
+  suggested_category: Category | null;
+}
