@@ -26,6 +26,20 @@ const pixPayload = (documentNumber: string, name = 'Recebedor') => ({
 const noLookup: CnpjLookup = { lookup: vi.fn(async () => { throw new Error('não deveria consultar'); }) };
 
 describe('categorização em camadas', () => {
+  it('exclui pagamento de fatura mesmo com memória de contraparte', async () => {
+    const store = new FakeStore();
+    store.memory.push({
+      key_type: 'documento', key: CPF, document_kind: 'cpf', display_name: 'Recebedor',
+      category: 'Compras', source: 'manual', confirmed: true
+    });
+    const layered = new LayeredCategorizer(store, noLookup);
+    const result = await layered.categorize(
+      { ...debit, descricao: 'PAGAMENTO FATURA CARTAO', valor_centavos: 15000 },
+      pixPayload(CPF), [], []
+    );
+    expect(result).toMatchObject({ categoria: 'Excluir', camada: 'fallback' });
+  });
+
   it('camada 1: memória por documento prevalece sobre fallback', async () => {
     const store = new FakeStore();
     store.memory.push({
