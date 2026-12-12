@@ -84,6 +84,47 @@ async function issueToken(app: ReturnType<typeof buildApp>['app'], scope: string
 }
 
 describe('ItemHealthService', () => {
+  it.each([
+    ['needs_attention', 'Reautenticar'],
+    ['error', 'Verificar o item']
+  ] as const)('mantém a orientação de %s quando a verificação fica stale', async (status, orientacao) => {
+    const store = new MemoryHealthStore();
+    store.records.set(ITEM, {
+      item_id: ITEM, status, detalhe: null, pluggy_status: null,
+      ultima_verificacao: '2026-12-12T08:00:00.000Z',
+      ultima_sincronizacao_ok: null, estado_desde: '2026-12-12T08:00:00.000Z',
+      falhas_consecutivas: 1
+    });
+    const health = new ItemHealthService(store, () => new Date('2026-12-12T12:00:00.001Z'));
+
+    const result = await health.health();
+    expect(result.itens[0]).toMatchObject({ status: 'stale' });
+    expect(result.itens[0]?.acao_recomendada).toContain(orientacao);
+  });
+
+  it('inclui itens configurados sem registro e detecta verificações antigas', async () => {
+    const store = new MemoryHealthStore();
+    let clock = new Date('2026-12-12T12:00:00Z');
+    const health = new ItemHealthService(store, () => clock);
+    const outro = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+    expect(await health.health([ITEM, outro, ITEM])).toMatchObject({
+      ok: false,
+      itens: [
+        { item_id: ITEM, status: 'desconhecido', ultima_verificacao: null, estado_desde: null },
+        { item_id: outro, status: 'desconhecido' }
+      ]
+    });
+    await health.record({ itemId: ITEM, status: 'ok', sincronizou: true, fonte: 'reconcile' });
+    expect(await health.health([ITEM, outro])).toMatchObject({
+      ok: false, itens: [{ item_id: ITEM, status: 'ok' }, { item_id: outro, status: 'desconhecido' }]
+    });
+    clock = new Date('2026-12-12T14:00:00Z');
+    expect((await health.health([ITEM])).ok).toBe(true);
+    clock = new Date('2026-12-12T14:00:00.001Z');
+    expect(await health.health([ITEM])).toMatchObject({ ok: false, itens: [{ status: 'stale' }] });
+    expect(store.records.get(ITEM)?.status).toBe('ok');
+  });
+
   it('transição ok -> needs_attention alerta uma vez; permanência só sobe o contador', async () => {
     const store = new MemoryHealthStore();
     let clock = new Date('2026-12-11T22:05:00-03:00');
@@ -279,6 +320,19 @@ describe('webhooks e endpoint /saude/itens', () => {
     expect(response.body.itens).toHaveLength(1);
     expect(response.body.itens[0]).toMatchObject({ item_id: ITEM, status: 'needs_attention', falhas_consecutivas: 1 });
     expect(response.body.itens[0].acao_recomendada).toContain('Meu Pluggy');
+  });
+
+  it('GET /saude/itens inclui itens configurados mesmo com tabela vazia', async () => {
+    vi.stubEnv('PLUGGY_ITEM_IDS', ITEM);
+    try {
+      const { app } = buildApp(new MemoryHealthStore());
+      const token = await issueToken(app, 'saude:ler');
+      const response = await request(app).get('/saude/itens').auth(token, { type: 'bearer' });
+      expect(response.status).toBe(200);
+      expect(response.body).toMatchObject({
+        ok: false, itens: [{ item_id: ITEM, status: 'desconhecido', ultima_verificacao: null }]
+      });
+    } finally { vi.unstubAllEnvs(); }
   });
 
   it('sem a tabela, /saude/itens responde 503 e o webhook continua funcionando', async () => {

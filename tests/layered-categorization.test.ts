@@ -88,13 +88,18 @@ describe('categorização em camadas', () => {
 
   it('camada 2: falha da BrasilAPI não quebra nem cacheia o erro', async () => {
     const store = new FakeStore();
-    const lookup = vi.fn(async (): Promise<CnpjInfo> => { throw new Error('timeout'); });
+    const aviso = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const lookup = vi.fn(async (): Promise<CnpjInfo> => { throw new Error(`timeout ${CNPJ}`); });
     const layered = new LayeredCategorizer(store, { lookup });
-    const result = await layered.categorize(
-      { ...debit, descricao: 'COMPRA ASSAI' }, pixPayload(CNPJ), [], []
-    );
-    expect(result).toMatchObject({ categoria: 'Mercado', camada: 'fallback' });
-    expect(store.cache).toHaveLength(0);
+    try {
+      const result = await layered.categorize(
+        { ...debit, descricao: 'COMPRA ASSAI' }, pixPayload(CNPJ), [], []
+      );
+      expect(result).toMatchObject({ categoria: 'Mercado', camada: 'fallback' });
+      expect(store.cache).toHaveLength(0);
+      expect(aviso).toHaveBeenCalledWith({ mensagem: 'Consulta BrasilAPI falhou', evento: 'brasilapi/consulta' });
+      expect(JSON.stringify(aviso.mock.calls)).not.toContain(CNPJ);
+    } finally { aviso.mockRestore(); }
   });
 
   it('camada 3: memória por nome do estabelecimento cobre compras', async () => {

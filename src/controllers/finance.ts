@@ -5,6 +5,7 @@ import { BadRequest, pageResponse, parsePageQuery } from '../services/pagination
 import { configuredItemIds, ReconcileService } from '../services/reconcile';
 import { dataInicialJanela, JANELA_WEBHOOK_DIAS, SyncService } from '../services/sync';
 import { ContaIgnorada } from '../services/pluggy';
+import { registrarLog } from '../services/log';
 import { ReviewService } from '../services/review';
 import { ItemHealthService } from '../services/item-health';
 import { OAuthError, OAuthService, TokenRateLimiter } from '../services/oauth';
@@ -296,6 +297,20 @@ export class FinanceController {
       const results = await this.reconcileService.reconcile(itemIds);
       const failed = results.some((result) => result.outcome === 'error');
       if (logId !== null) await this.repository.logStatus(logId, failed ? 'failed' : 'completed').catch(() => undefined);
+      const resumo = {
+        itens: results.map(({ item_id, outcome }) => ({ item_id, outcome })),
+        sincronizados: results.filter(({ outcome }) => ['updated', 'skipped_too_soon', 'managed_externally'].includes(outcome)).length,
+        falhas: results.filter(({ outcome }) => outcome === 'error' || outcome === 'needs_attention').length,
+        ignorados: results.filter(({ outcome }) => outcome === 'pending').length
+      };
+      try {
+        const resumoId = await this.repository.log('cron/reconcile-summary', null, resumo);
+        await this.repository.logStatus(resumoId, resumo.falhas > 0 ? 'failed' : 'completed');
+      } catch {
+        registrarLog('aviso', 'Falha ao registrar resumo da reconciliação', {
+          rota: '/cron/reconcile', evento: 'cron/reconcile-summary'
+        });
+      }
       response.json({ ok: !failed, itens: results });
     } catch (error) { next(error); }
   };
@@ -307,6 +322,10 @@ export class FinanceController {
           && !z.string().uuid().safeParse(parsed.data.itemId).success)
         || (parsed.data.event === 'transactions/deleted' && !parsed.data.transactionIds)) throw new BadRequest('Payload inválido');
       const payload = parsed.data;
+      if (relevantEvents.has(payload.event) || deletedEvents.has(payload.event) || payload.event === 'item/error') {
+        response.locals.evento = payload.event;
+        response.locals.item = payload.itemId;
+      }
       if (payload.clientId && payload.clientId !== process.env.PLUGGY_CLIENT_ID) { response.status(403).json({ erro: { codigo: 'forbidden', mensagem: 'Forbidden' } }); return; }
       const logId = await this.repository.log(payload.event, payload.itemId ?? null, payload);
       try {
@@ -400,7 +419,7 @@ export class FinanceController {
    */
   itemHealth: RequestHandler = async (_request, response, _next) => {
     try {
-      response.json(await this.health.health());
+      response.json(await this.health.health(configuredItemIds()));
     } catch (error) {
       console.error('Saúde dos itens indisponível (migração 005 aplicada?)', error instanceof Error ? error.message : 'erro desconhecido');
       response.status(503).json({ erro: { codigo: 'temporarily_unavailable', mensagem: 'Saúde dos itens indisponível; verifique as migrações 005/006 no Supabase.' } });

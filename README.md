@@ -275,7 +275,7 @@ Ressalvas do cron do Supabase: os horários do `pg_cron` são sempre UTC; no pla
 
 O `vercel.json` também agenda a reconciliação uma vez por dia (`0 9 * * *` UTC, ou seja, entre 06:00 e 06:59 em São Paulo), como rede de segurança caso o job do Supabase pare. No plano Hobby da Vercel, cron jobs rodam no máximo uma vez por dia, em qualquer minuto dentro da hora agendada; uma expressão mais frequente faz o deploy falhar. Chamadas sobrepostas dos dois agendadores são inofensivas: a Pluggy responde `409` e o resultado é `skipped_too_soon`.
 
-A resposta traz o resultado por item (`outcome`): `updated`, `skipped_too_soon`, `managed_externally`, `pending`, `needs_attention` (MFA ou credenciais — só o usuário resolve, no portal Meu Pluggy) ou `error`. Uma falha em um item não impede os demais, e cada execução é registrada em `webhook_events` com `event_type = 'cron/reconcile'`.
+A resposta traz o resultado por item (`outcome`): `updated`, `skipped_too_soon`, `managed_externally`, `pending`, `needs_attention` (MFA ou credenciais — só o usuário resolve, no portal Meu Pluggy) ou `error`. Uma falha em um item não impede os demais, e cada execução é registrada em `webhook_events` com `event_type = 'cron/reconcile'`. Ao concluir, `cron/reconcile-summary` registra os outcomes e as contagens, sem detalhes ou payload bruto: `sincronizados` conta `updated`, `skipped_too_soon` e `managed_externally` (todos sincronizam o que estiver disponível); `falhas` conta `error` e `needs_attention`; `ignorados` conta `pending` (coleta ainda em andamento, aguardando webhook). O evento-resumo fica `failed` quando há qualquer `error` ou `needs_attention`, enquanto a resposta e o evento principal `cron/reconcile` ficam `ok`/`completed` quando não há `error` — `needs_attention` é indicado no resultado por item e no resumo. Falha ao registrar o resumo não interrompe a resposta.
 
 Cada item sincronizado com sucesso também inclui `contas_ignoradas` no mesmo formato do sync manual; para itens não sincronizados ou com falha o campo é `null`, não uma contagem zero.
 
@@ -307,6 +307,8 @@ O estado de cada item é persistido em `pluggy_item_health` (migração `sql/005
 
 A transição para `needs_attention` ou `error` gera um registro distinto em `webhook_events` (`event_type = 'item/health-alert'`) e um log de erro estruturado, **uma única vez por transição**: permanecer no estado só incrementa `falhas_consecutivas`, sem repetir o alerta a cada hora. A volta para `ok` (ou `managed_externally`, no caso dos itens Meu Pluggy) registra `item/health-recovered` e zera o contador.
 
+Itens em `PLUGGY_ITEM_IDS` sem registro aparecem como `desconhecido`. A idade da última verificação é calculada no servidor: após **2 horas**, o status exibido passa a `stale`. Ambos tornam `ok` falso; o registro persistido não é alterado.
+
 Consulta (escopo `saude:ler`):
 
 ```bash
@@ -327,6 +329,7 @@ curl -s https://SUA-API.vercel.app/saude/itens \
 | `needs_attention` | A conexão com o banco pede confirmação/MFA ou as credenciais falharam | Reautenticar o item no portal Meu Pluggy; depois a reconciliação volta a coletar sozinha |
 | `error` | Falha na coleta/sincronização | Verificar o item no portal e os logs; se persistir, reconectar |
 | `desconhecido` | Sem verificação registrada | Aguardar a próxima reconciliação |
+| `stale` | Última verificação há mais de 2 horas | Verificar a reconciliação e os logs da API |
 
 Ativação: execute [sql/005_item_health.sql](sql/005_item_health.sql) uma única vez no SQL Editor do Supabase. Além da tabela de saúde, ele atualiza o check de escopos de `oauth_access_tokens` para incluir `saude:ler` (sem isso, emitir token com o escopo novo falha). Depois, execute [sql/006_item_health_managed_externally.sql](sql/006_item_health_managed_externally.sql) para o status `managed_externally` dos itens Meu Pluggy poder ser gravado — sem ele, a reconciliação e a coleta funcionam normalmente, mas o registro de saúde desses itens degrada com warning até a migração rodar. Nenhuma variável de ambiente nova.
 

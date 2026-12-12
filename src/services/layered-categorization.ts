@@ -4,6 +4,7 @@ import {
 import { categorize, isCardBillPayment } from './categorization';
 import { Counterparty, extractCounterparty } from './counterparty';
 import { categoryForCnae, CnpjLookup } from './cnae';
+import { registrarLog } from './log';
 
 /**
  * Categorização em camadas por contraparte (issue #9), nesta ordem
@@ -147,9 +148,9 @@ export class LayeredCategorizer {
       let info;
       try {
         info = await this.cnpjLookup.lookup(cnpj);
-      } catch (error) {
+      } catch {
         // Falha transitória não é cacheada: tenta de novo na próxima sync.
-        console.warn(`Consulta BrasilAPI falhou para CNPJ ${cnpj}`, error instanceof Error ? error.message : error);
+        registrarLog('aviso', 'Consulta BrasilAPI falhou', { evento: 'brasilapi/consulta' });
         return null;
       }
       cached = {

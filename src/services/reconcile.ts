@@ -1,6 +1,7 @@
 import { ContaIgnorada, PluggyClient, PluggyError, PluggyItemStatus } from './pluggy';
 import { dataInicialJanela, JANELA_RECONCILIACAO_DIAS, SyncService } from './sync';
 import { ItemHealthService } from './item-health';
+import { registrarLog } from './log';
 
 export type ReconcileOutcome =
   | 'updated'            // atualização concluída e transações sincronizadas
@@ -139,10 +140,10 @@ export class ReconcileService {
         }
       } else if (error instanceof PluggyError && error.status === 400) {
         // Ex.: parâmetro de MFA exigido para iniciar a atualização.
-        console.error(`Reconciliação: item ${itemId} precisa de ação do usuário (${error.code ?? error.status})`);
+        registrarLog('erro', 'Item precisa de ação do usuário', { rota: '/cron/reconcile', item: itemId, evento: 'reconcile/atualizacao' });
         return { ...base, outcome: 'needs_attention', error: error.message };
       } else {
-        console.error(`Reconciliação: falha ao pedir atualização do item ${itemId}: ${message(error)}`);
+        registrarLog('erro', 'Falha ao pedir atualização do item', { rota: '/cron/reconcile', item: itemId, evento: 'reconcile/atualizacao' });
         return { ...base, error: message(error) };
       }
     }
@@ -153,7 +154,7 @@ export class ReconcileService {
         item = await this.pluggy.itemStatus(itemId);
       }
     } catch (error) {
-      console.error(`Reconciliação: falha ao acompanhar o item ${itemId}: ${message(error)}`);
+      registrarLog('erro', 'Falha ao acompanhar o item', { rota: '/cron/reconcile', item: itemId, evento: 'reconcile/acompanhamento' });
       return { ...base, status: item.status, execution_status: item.executionStatus ?? null, error: message(error) };
     }
 
@@ -166,7 +167,7 @@ export class ReconcileService {
       return { ...result, outcome: 'pending' };
     }
     if (NEEDS_ATTENTION.has(item.status)) {
-      console.error(`Reconciliação: item ${itemId} em ${item.status}; requer ação do usuário no portal Meu Pluggy`);
+      registrarLog('erro', 'Item precisa de ação do usuário', { rota: '/cron/reconcile', item: itemId, evento: 'reconcile/estado' });
       return { ...result, outcome: 'needs_attention', error: item.error?.message ?? `Item em ${item.status}` };
     }
     // UPDATED, OUTDATED (coleta parcial/com erro recuperável), 409 ou item
@@ -184,7 +185,7 @@ export class ReconcileService {
         : skippedTooSoon ? 'skipped_too_soon' : 'updated';
       return result;
     } catch (error) {
-      console.error(`Reconciliação: falha ao sincronizar o item ${itemId}: ${message(error)}`);
+      registrarLog('erro', 'Falha ao sincronizar o item', { rota: '/cron/reconcile', item: itemId, evento: 'reconcile/sincronizacao' });
       return { ...result, outcome: 'error', error: message(error) };
     }
   }
