@@ -1,14 +1,17 @@
 import { Router } from 'express';
 import { FinanceController } from '../controllers/finance';
-import { cronAuth, museAuth, webhookAuth } from '../middlewares/auth';
+import { cronAuth, requireScope, webhookAuth } from '../middlewares/auth';
+import { OAuthService } from '../services/oauth';
 
-export function routes(controller: FinanceController): Router {
+export function routes(controller: FinanceController, oauth: OAuthService): Router {
   const router = Router();
-  router.get('/transacoes', museAuth, controller.list);
-  router.post('/sync/item/:itemId', museAuth, controller.manualSync);
+  // Emissão de access_token OAuth2 (issue #6, client credentials).
+  router.post('/oauth/token', controller.oauthToken);
+  router.get('/transacoes', requireScope('transacoes:ler', oauth), controller.list);
+  router.post('/sync/item/:itemId', requireScope('sync:executar', oauth), controller.manualSync);
   router.post('/webhooks/pluggy', webhookAuth, controller.webhook);
-  router.get('/revisao/categorias', museAuth, controller.reviewPending);
-  router.post('/revisao/categorias/confirmar', museAuth, controller.reviewConfirm);
+  router.get('/revisao/categorias', requireScope('revisao:ler', oauth), controller.reviewPending);
+  router.post('/revisao/categorias/confirmar', requireScope('revisao:confirmar', oauth), controller.reviewConfirm);
   // Reconciliação agendada: cron do Supabase (POST) e da Vercel (GET).
   router.get('/cron/reconcile', cronAuth, controller.reconcile);
   router.post('/cron/reconcile', cronAuth, controller.reconcile);

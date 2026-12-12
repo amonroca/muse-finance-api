@@ -5,6 +5,7 @@ import { BadRequest, pageResponse, parsePageQuery } from '../services/pagination
 import { configuredItemIds, ReconcileService } from '../services/reconcile';
 import { SyncService } from '../services/sync';
 import { ReviewService } from '../services/review';
+import { OAuthError, OAuthService, TokenRateLimiter } from '../services/oauth';
 import { categories } from '../types/domain';
 
 const webhookSchema = z.object({ event: z.string().min(1).max(100), itemId: z.string().min(1).max(256).optional(), clientId: z.string().optional() }).passthrough();
@@ -12,13 +13,79 @@ const relevantEvents = new Set(['item/created', 'item/updated', 'transactions/cr
 
 export class FinanceController {
   private readonly review: ReviewService;
+  private readonly tokenRateLimiter = new TokenRateLimiter();
   constructor(
     private readonly repository: FinanceRepository,
     private readonly sync: SyncService,
-    private readonly reconcileService?: ReconcileService
+    private readonly reconcileService?: ReconcileService,
+    private readonly oauth?: OAuthService
   ) {
     this.review = new ReviewService(repository);
   }
+  /**
+   * Emissão de access_token OAuth2 (issue #6): fluxo client credentials.
+   * Aceita as credenciais no corpo (form-urlencoded padrão OAuth2 ou JSON)
+   * ou no cabeçalho Authorization: Basic. Erros seguem o formato OAuth2
+   * (error/error_description); tentativas falhas repetidas do mesmo IP
+   * são limitadas (429 + Retry-After).
+   */
+  oauthToken: RequestHandler = async (request, response, next) => {
+    try {
+      response.set('Cache-Control', 'no-store');
+      response.set('Pragma', 'no-cache');
+      if (!this.oauth) {
+        response.status(503).json({ error: 'temporarily_unavailable', error_description: 'OAuth2 não configurado no servidor' });
+        return;
+      }
+      const ip = request.ip ?? 'desconhecido';
+      const retryAfter = this.tokenRateLimiter.retryAfterSeconds(ip);
+      if (retryAfter > 0) {
+        response.set('Retry-After', String(retryAfter));
+        response.status(429).json({ error: 'temporarily_unavailable', error_description: 'Muitas tentativas falhas; tente novamente mais tarde' });
+        return;
+      }
+      const body = (request.body ?? {}) as Record<string, unknown>;
+      const text = (value: unknown) => typeof value === 'string' ? value : undefined;
+      let clientId = text(body.client_id);
+      let clientSecret = text(body.client_secret);
+      let basicAuth = false;
+      const basic = /^Basic\s+(\S+)$/i.exec(request.header('Authorization') ?? '');
+      if (basic?.[1]) {
+        const decoded = Buffer.from(basic[1], 'base64').toString('utf8');
+        const separator = decoded.indexOf(':');
+        if (separator >= 0) {
+          try {
+            clientId = decodeURIComponent(decoded.slice(0, separator));
+            clientSecret = decodeURIComponent(decoded.slice(separator + 1));
+          } catch {
+            clientId = decoded.slice(0, separator);
+            clientSecret = decoded.slice(separator + 1);
+          }
+          basicAuth = true;
+        }
+      }
+      try {
+        const issued = await this.oauth.issueToken({
+          grantType: text(body.grant_type),
+          clientId,
+          clientSecret,
+          scope: text(body.scope),
+          basicAuth
+        });
+        response.json(issued);
+      } catch (error) {
+        if (error instanceof OAuthError) {
+          if (error.error === 'invalid_client') {
+            this.tokenRateLimiter.recordFailure(ip);
+            if (basicAuth) response.set('WWW-Authenticate', 'Basic realm="muse-finance-api"');
+          }
+          response.status(error.status).json({ error: error.error, error_description: error.description });
+          return;
+        }
+        throw error;
+      }
+    } catch (error) { next(error); }
+  };
   list: RequestHandler = async (request, response, next) => {
     try {
       const query = parsePageQuery(request.query);
