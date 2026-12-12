@@ -1,4 +1,4 @@
-import { PluggyClient, PluggyError, PluggyItemStatus } from './pluggy';
+import { ContaIgnorada, PluggyClient, PluggyError, PluggyItemStatus } from './pluggy';
 import { SyncService } from './sync';
 import { ItemHealthService } from './item-health';
 
@@ -16,6 +16,7 @@ export interface ReconcileItemResult {
   status: string | null;
   execution_status: string | null;
   transacoes_processadas: number | null;
+  contas_ignoradas: { quantidade: number; contas: ContaIgnorada[] } | null;
   error: string | null;
 }
 
@@ -107,7 +108,7 @@ export class ReconcileService {
   private async reconcileItem(itemId: string, deadline: number): Promise<ReconcileItemResult> {
     const base: ReconcileItemResult = {
       item_id: itemId, outcome: 'error', status: null, execution_status: null,
-      transacoes_processadas: null, error: null
+      transacoes_processadas: null, contas_ignoradas: null, error: null
     };
     let item: PluggyItemStatus;
     let skippedTooSoon = false;
@@ -171,8 +172,10 @@ export class ReconcileService {
     // UPDATED, OUTDATED (coleta parcial/com erro recuperável), 409 ou item
     // Meu Pluggy: sincroniza o que estiver disponível; upserts tornam
     // isso idempotente.
+    const contasIgnoradas: ContaIgnorada[] = [];
     try {
-      result.transacoes_processadas = await this.sync.syncItem(itemId);
+      result.transacoes_processadas = await this.sync.syncItem(itemId, undefined, undefined, contasIgnoradas);
+      result.contas_ignoradas = { quantidade: contasIgnoradas.length, contas: contasIgnoradas };
       result.outcome = managedExternally
         ? 'managed_externally'
         : skippedTooSoon ? 'skipped_too_soon' : 'updated';

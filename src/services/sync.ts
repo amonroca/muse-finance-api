@@ -2,7 +2,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { mapTransaction, pluggyTransactionSchema } from '../mappers/transaction';
 import { FinanceRepository } from '../repositories/finance';
 import { Transaction } from '../types/domain';
-import { PluggyClient } from './pluggy';
+import { ContaIgnorada, PluggyClient } from './pluggy';
 import { ExchangeRateService } from './exchange-rate';
 import { BrasilApiClient } from './cnae';
 import { LayeredCategorizer } from './layered-categorization';
@@ -28,9 +28,9 @@ export class SyncService {
     private readonly exchangeRate = new ExchangeRateService(),
     private readonly layered = new LayeredCategorizer(repository, new BrasilApiClient())
   ) {}
-  async syncItem(itemId: string, dateFrom?: string, metrics?: SyncMetrics): Promise<number> {
+  async syncItem(itemId: string, dateFrom?: string, metrics?: SyncMetrics, contasIgnoradas?: ContaIgnorada[]): Promise<number> {
     await this.pluggy.assertItem(itemId);
-    const [accounts, rules] = await Promise.all([this.pluggy.accounts(itemId), this.repository.rules()]);
+    const [accounts, rules] = await Promise.all([this.pluggy.accounts(itemId, (conta) => contasIgnoradas?.push(conta)), this.repository.rules()]);
     await this.layered.prepare();
     let total = 0;
     for (const account of accounts) {

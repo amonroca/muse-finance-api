@@ -23,8 +23,9 @@ afterEach(() => { delete process.env.MUSE_API_TOKEN; delete process.env.MUSE_API
 
 describe('API Muse', () => {
   it('retorna métricas do sync manual sem contar duplicadas e ignoradas como processadas', async () => {
-    vi.mocked(sync.syncItem).mockImplementationOnce(async (_item, _date, metrics) => {
+    vi.mocked(sync.syncItem).mockImplementationOnce(async (_item, _date, metrics, contas) => {
       Object.assign(metrics!, { inseridas: 2, atualizadas: 1, ignoradas: 3, duplicadas: 4 });
+      contas!.push({ conta_id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', motivo: 'subtipo_ausente' });
       return 10;
     });
     const response = await request(app).post('/sync/item/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa')
@@ -32,7 +33,8 @@ describe('API Muse', () => {
     expect(response.status).toBe(200);
     expect(response.body).toEqual({
       item_id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', transacoes_processadas: 3,
-      transacoes_inseridas: 2, transacoes_atualizadas: 1, transacoes_ignoradas: 3, transacoes_duplicadas: 4
+      transacoes_inseridas: 2, transacoes_atualizadas: 1, transacoes_ignoradas: 3, transacoes_duplicadas: 4,
+      contas_ignoradas: { quantidade: 1, contas: [{ conta_id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', motivo: 'subtipo_ausente' }] }
     });
   });
   it('padroniza erros de autenticação, entrada, rota, webhook e servidor', async () => {
