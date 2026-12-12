@@ -93,4 +93,32 @@ describe('cache de câmbio PTAX', () => {
       { onConflict: 'data', ignoreDuplicates: true }
     );
   });
+
+  it('usa cotação persistida válida e consulta o BCB quando ela é inválida', async () => {
+    const store = new FakeStore();
+    store.rates.set('2025-03-07', '5');
+    store.rates.set('2025-03-06', '0');
+    const fetchMock = vi.fn(async () => Response.json({ value: [{ cotacaoVenda: 4.5 }] }));
+    vi.stubGlobal('fetch', fetchMock);
+    const service = new ExchangeRateService(store);
+
+    expect(await service.usdToBrl(2, '2025-03-07')).toBe('10.00');
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(await service.usdToBrl(2, '2025-03-06')).toBe('9.00');
+    expect(fetchMock).toHaveBeenCalledOnce();
+    expect(store.rates.get('2025-03-06')).toBe('4.5');
+  });
+
+  it('propaga erros de leitura e gravação do repositório', async () => {
+    const error = new Error('erro do banco');
+    const maybeSingle = vi.fn().mockResolvedValue({ data: null, error });
+    const eq = vi.fn().mockReturnValue({ maybeSingle });
+    const select = vi.fn().mockReturnValue({ eq });
+    const upsert = vi.fn().mockResolvedValue({ error });
+    vi.mocked(supabase).mockReturnValue({ from: vi.fn().mockReturnValue({ select, upsert }) } as never);
+    const repository = new FinanceRepository();
+
+    await expect(repository.getExchangeRate('2025-03-07')).rejects.toBe(error);
+    await expect(repository.saveExchangeRate('2025-03-07', '5')).rejects.toBe(error);
+  });
 });
