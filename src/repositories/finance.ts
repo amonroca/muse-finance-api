@@ -3,6 +3,9 @@ import { Category, CnpjCacheEntry, DeletedTransaction, MemoryEntry, PaymentMetho
 import type {
   FormaEstabelecimentoCursor, FormaEstabelecimentoRow
 } from '../services/reclassify-forma-estabelecimento';
+import type {
+  CategoriasCursor, CategoriasRow
+} from '../services/reclassify-categorias';
 import { OAuthTokenRecord } from '../services/oauth';
 import { ItemHealthRecord } from '../services/item-health';
 
@@ -13,40 +16,104 @@ const FORMAS_DETALHADAS = new Set(['boleto', 'ted', 'tarifa', 'saque', 'convenio
 
 export class FinanceRepository {
   private warnedFormaPagamento = false;
+  private warnedCategoriaManual = false;
   async rules(): Promise<Rule[]> {
     const { data, error } = await supabase().from('categorization_rules').select('*').eq('active', true).order('priority').order('id');
     if (error) throw error;
     return data as Rule[];
   }
+  /**
+   * Upsert do sync (issue #17, fase 1): via RPC
+   * upsert_muse_transactions (sql/011), que preserva a categoria de
+   * linha com correção manual e atualiza todos os outros campos,
+   * atomicamente no banco. Sem a migração 011, degrada para o upsert
+   * antigo com warning único — o sync não quebra, só a proteção ainda
+   * não vale. Nos dois caminhos, a degradação da forma detalhada
+   * (issue #10, check da migração 010) continua funcionando.
+   */
   async upsert(transactions: Transaction[]): Promise<void> {
     for (let index = 0; index < transactions.length; index += 100) {
       const batch = transactions.slice(index, index + 100);
-      const { error } = await supabase().from('transactions').upsert(batch, { onConflict: 'id' });
+      const error = await this.upsertBatchViaRpc(batch);
       if (!error) continue;
-      // Degradação graciosa (issue #10): se a migração 010 ainda não
-      // rodou, o check antigo rejeita as formas detalhadas com 23514.
-      // Em vez de quebrar o sync inteiro, regrava o lote com essas
-      // transações como `debito` (o comportamento anterior); quando a
-      // migração rodar, o próximo sync corrige os valores. A mensagem
-      // do erro não é logada: ela pode conter a linha rejeitada.
-      const degradar = error.code === '23514'
-        && batch.some((transaction) => FORMAS_DETALHADAS.has(transaction.forma_pagamento));
-      if (!degradar) throw error;
-      if (!this.warnedFormaPagamento) {
-        this.warnedFormaPagamento = true;
-        console.warn(
-          'forma_pagamento detalhada rejeitada pelo banco (migração 010 aplicada?); '
-          + 'gravando como debito até a migração rodar'
-        );
+      if (this.rpcAusente(error)) {
+        if (!this.warnedCategoriaManual) {
+          this.warnedCategoriaManual = true;
+          console.warn(
+            'RPC upsert_muse_transactions indisponível (migração 011 aplicada?); '
+            + 'sync seguindo sem a proteção de categoria manual até a migração rodar'
+          );
+        }
+        await this.upsertBatchViaTabela(batch);
+        continue;
       }
-      const { error: retryError } = await supabase().from('transactions').upsert(
-        batch.map((transaction) => FORMAS_DETALHADAS.has(transaction.forma_pagamento)
-          ? { ...transaction, forma_pagamento: 'debito' as const }
-          : transaction),
-        { onConflict: 'id' }
-      );
-      if (retryError) throw retryError;
+      if (!this.degradarForma(batch, error)) throw error;
+      const retryError = await this.upsertBatchViaRpc(this.batchFormaDegradada(batch));
+      if (!retryError) continue;
+      if (this.rpcAusente(retryError)) {
+        await this.upsertBatchViaTabela(this.batchFormaDegradada(batch));
+        continue;
+      }
+      throw retryError;
     }
+  }
+  /** Erro do PostgREST/Postgres quando a função RPC ainda não existe. */
+  private rpcAusente(error: { code?: string; message?: string }): boolean {
+    return error.code === 'PGRST202' || error.code === '42883'
+      || (typeof error.message === 'string'
+        && error.message.includes('upsert_muse_transactions')
+        && /does not exist|could not find/i.test(error.message));
+  }
+  /**
+   * Degradação graciosa (issue #10): se a migração 010 ainda não
+   * rodou, o check antigo rejeita as formas detalhadas com 23514.
+   * Em vez de quebrar o sync inteiro, o lote é regravado com essas
+   * transações como `debito` (o comportamento anterior); quando a
+   * migração rodar, o próximo sync corrige os valores. A mensagem do
+   * erro não é logada: ela pode conter a linha rejeitada.
+   */
+  private degradarForma(batch: Transaction[], error: { code?: string }): boolean {
+    const degradar = error.code === '23514'
+      && batch.some((transaction) => FORMAS_DETALHADAS.has(transaction.forma_pagamento));
+    if (degradar && !this.warnedFormaPagamento) {
+      this.warnedFormaPagamento = true;
+      console.warn(
+        'forma_pagamento detalhada rejeitada pelo banco (migração 010 aplicada?); '
+        + 'gravando como debito até a migração rodar'
+      );
+    }
+    return degradar;
+  }
+  private batchFormaDegradada(batch: Transaction[]): Transaction[] {
+    return batch.map((transaction) => FORMAS_DETALHADAS.has(transaction.forma_pagamento)
+      ? { ...transaction, forma_pagamento: 'debito' as const }
+      : transaction);
+  }
+  private async upsertBatchViaRpc(
+    batch: Transaction[]
+  ): Promise<{ code?: string; message?: string } | null> {
+    // Só os campos do sync vão no payload: marcador manual e tombstone
+    // nunca são escritos por aqui, mesmo se a linha lida os trouxer.
+    const payload = batch.map(({
+      categoria_manual: _manual, categoria_manual_em: _manualEm,
+      excluida_em: _excluida, restaurada_em: _restaurada,
+      exclusao_fonte: _fonte, ...camposSync
+    }) => camposSync);
+    const { error } = await supabase().rpc('upsert_muse_transactions', {
+      p_transacoes: payload
+    });
+    return error;
+  }
+  /** Caminho antigo, só enquanto a migração 011 não rodou. */
+  private async upsertBatchViaTabela(batch: Transaction[]): Promise<void> {
+    const { error } = await supabase().from('transactions').upsert(batch, { onConflict: 'id' });
+    if (!error) return;
+    if (!this.degradarForma(batch, error)) throw error;
+    const { error: retryError } = await supabase().from('transactions').upsert(
+      this.batchFormaDegradada(batch),
+      { onConflict: 'id' }
+    );
+    if (retryError) throw retryError;
   }
   async transactionsByIds(ids: string[]): Promise<Transaction[]> {
     const result: Transaction[] = [];
@@ -131,8 +198,14 @@ export class FinanceRepository {
     return data as MemoryEntry[];
   }
   async upsertMemory(entry: MemoryEntry): Promise<void> {
+    // Issue #17: sugestão automática de CNAE nunca sobrescreve memória
+    // existente — em especial a manual confirmada, inclusive se a
+    // confirmação acontecer durante um sync. ON CONFLICT DO NOTHING
+    // via ignoreDuplicates. Confirmar/corrigir (manual) continua
+    // sobrescrevendo, porque é intenção explícita do usuário.
+    const automatica = entry.source === 'cnae_sugestao' && !entry.confirmed;
     const { error } = await supabase().from('counterparty_memory')
-      .upsert(entry, { onConflict: 'key_type,key' });
+      .upsert(entry, { onConflict: 'key_type,key', ignoreDuplicates: automatica });
     if (error) throw error;
   }
   async cnpjCacheEntries(): Promise<CnpjCacheEntry[]> {
@@ -157,31 +230,38 @@ export class FinanceRepository {
     // migração 009 a coluna não existe e o campo vem undefined.
     return (data as Transaction[]).filter((row) => !row.excluida_em);
   }
-  /** Página do histórico completo para o script de reclassificação. */
-  async transactionsPage(offset: number, limit: number): Promise<Transaction[]> {
-    const { data, error } = await supabase().from('transactions')
-      .select('*')
-      .order('data_hora', { ascending: true }).order('id', { ascending: true })
-      .range(offset, offset + limit - 1);
-    if (error) throw error;
-    return data as Transaction[];
-  }
+  /**
+   * Update de categoria do reclassify padrão (issue #17): a guarda
+   * categoria_manual = false no próprio update garante que linha com
+   * correção manual nunca é sobrescrita, mesmo em corrida com o
+   * script. Sem a migração 011 a coluna não existe e o erro é
+   * traduzido para a causa, em vez de degradar sem proteção.
+   */
   async updateCategory(id: string, categoria: Category): Promise<void> {
-    const { error } = await supabase().from('transactions').update({ categoria }).eq('id', id);
-    if (error) throw error;
+    const { error } = await supabase().from('transactions')
+      .update({ categoria })
+      .eq('id', id)
+      .eq('categoria_manual', false);
+    if (!error) return;
+    if (error.code === '42703' || error.code === 'PGRST204') {
+      throw new Error(
+        'Coluna categoria_manual ausente: rode a migração sql/011 antes do reclassify --apply'
+      );
+    }
+    throw error;
   }
   /**
-   * Página do histórico após o cursor (data_hora, id), para a fase 3
-   * da issue #10. Cursor em vez de offset: sync concorrente inserindo
-   * linhas não faz a paginação pular nem repetir registros. Select só
-   * das colunas que a derivação e as guardas usam.
+   * Página do histórico após o cursor (data_hora, id). Cursor em vez
+   * de offset: sync concorrente inserindo linhas não faz a paginação
+   * pular nem repetir registros.
    */
-  async transactionsPageAfter(
+  private async pageAfter<T>(
     cursor: FormaEstabelecimentoCursor | null,
-    limit: number
-  ): Promise<FormaEstabelecimentoRow[]> {
+    limit: number,
+    columns: string
+  ): Promise<T[]> {
     let query = supabase().from('transactions')
-      .select('id, data_hora, origem, tipo, forma_pagamento, estabelecimento, raw_payload, excluida_em')
+      .select(columns)
       .order('data_hora', { ascending: true }).order('id', { ascending: true })
       .limit(limit);
     if (cursor) {
@@ -192,7 +272,28 @@ export class FinanceRepository {
     }
     const { data, error } = await query;
     if (error) throw error;
-    return data as FormaEstabelecimentoRow[];
+    return data as T[];
+  }
+  /** Página da fase 3 da issue #10: só as colunas da derivação/guardas. */
+  async transactionsPageAfter(
+    cursor: FormaEstabelecimentoCursor | null,
+    limit: number
+  ): Promise<FormaEstabelecimentoRow[]> {
+    return this.pageAfter(
+      cursor, limit,
+      'id, data_hora, origem, tipo, forma_pagamento, estabelecimento, raw_payload, excluida_em'
+    );
+  }
+  /**
+   * Página do reclassify de categorias (issue #17): linha completa,
+   * incluindo categoria_manual quando a migração 011 já rodou (sem
+   * ela, o campo vem undefined e nenhuma linha é tratada como manual).
+   */
+  async transactionsCategoriasPageAfter(
+    cursor: CategoriasCursor | null,
+    limit: number
+  ): Promise<CategoriasRow[]> {
+    return this.pageAfter(cursor, limit, '*');
   }
   /**
    * Único update da fase 3 da issue #10: grava somente

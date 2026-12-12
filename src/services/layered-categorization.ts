@@ -6,13 +6,17 @@ import { Counterparty, extractCounterparty } from './counterparty';
 import { categoryForCnae, CnpjLookup } from './cnae';
 
 /**
- * Categorização em camadas por contraparte (issue #9), nesta ordem:
- *   1. memória por documento (CPF/CNPJ confirmado uma vez);
- *   2. CNPJ novo -> CNAE via BrasilAPI, com cache permanente: a categoria
- *      sugerida é aplicada de imediato, mas nasce NÃO confirmada na
- *      memória e aparece na fila de revisão até o usuário confirmar ou
- *      corrigir (a correção vira memória manual e prevalece);
- *   3. memória por nome do estabelecimento normalizado;
+ * Categorização em camadas por contraparte (issue #9), nesta ordem
+ * (precedência revista na issue #17):
+ *   0. pagamento de fatura -> Excluir (antes de tudo, no fallback);
+ *      correção manual pontual protegida não passa por aqui — ela é
+ *      preservada no upsert do sync (sql/011) e vence estas camadas;
+ *   1. memória manual por documento (CPF/CNPJ confirmado uma vez);
+ *   2. memória manual por nome do estabelecimento normalizado;
+ *   3. sugestão por CNAE não confirmada (memória existente ou CNPJ novo
+ *      -> BrasilAPI, com cache permanente): aplicada de imediato, mas
+ *      nasce NÃO confirmada, aparece na fila de revisão e nunca
+ *      sobrescreve memória manual;
  *   4. fallback atual (built-ins, regras do banco, categoria da Pluggy).
  *
  * As camadas 1-3 valem só para débitos: em créditos o recebedor é o
@@ -47,13 +51,19 @@ export class LayeredCategorizer {
   private readonly cnpjCache = new Map<string, CnpjCacheEntry>();
   private prepared = false;
   private lookupsLeft: number;
+  private readonly persistSuggestions: boolean;
 
   constructor(
     private readonly store: CounterpartyStore,
     private readonly cnpjLookup: CnpjLookup,
-    options: { maxCnpjLookups?: number } = {}
+    options: { maxCnpjLookups?: number; persistSuggestions?: boolean } = {}
   ) {
     this.lookupsLeft = options.maxCnpjLookups ?? 20;
+    // Issue #17: dry-run do reclassify não pode gravar memória nem
+    // cache de CNAE. Quem chama em modo somente leitura passa
+    // persistSuggestions: false; a sugestão continua valendo na
+    // sessão, só não persiste.
+    this.persistSuggestions = options.persistSuggestions ?? true;
   }
 
   /** Carrega memória e cache uma vez por sincronização. */
@@ -93,28 +103,35 @@ export class LayeredCategorizer {
     if (transaction.tipo !== 'debito' || isCardBillPayment(transaction)) return fallback();
     await this.prepare();
 
-    // Camada 1: memória por documento (inclui sugestão de CNAE ainda
-    // não confirmada, reportada como camada 'cnae').
-    if (contraparte.document) {
-      const entry = this.memory.get(`documento:${contraparte.document}`);
-      if (entry) {
-        return {
-          categoria: entry.category,
-          camada: entry.source === 'cnae_sugestao' && !entry.confirmed ? 'cnae' : 'documento',
-          contraparte
-        };
-      }
-      // Camada 2: CNPJ novo -> sugestão por CNAE.
-      if (contraparte.documentKind === 'cnpj') {
-        const suggested = await this.suggestFromCnae(contraparte);
-        if (suggested) return { categoria: suggested, camada: 'cnae', contraparte };
-      }
-    }
+    const manual = (entry: MemoryEntry | undefined): boolean =>
+      entry !== undefined && (entry.source === 'manual' || entry.confirmed);
+    const documentEntry = contraparte.document
+      ? this.memory.get(`documento:${contraparte.document}`)
+      : undefined;
+    const merchantEntry = contraparte.merchantKey
+      ? this.memory.get(`estabelecimento:${contraparte.merchantKey}`)
+      : undefined;
 
-    // Camada 3: memória por nome do estabelecimento.
-    if (contraparte.merchantKey) {
-      const entry = this.memory.get(`estabelecimento:${contraparte.merchantKey}`);
-      if (entry) return { categoria: entry.category, camada: 'estabelecimento', contraparte };
+    // Camada 1: memória manual por documento.
+    if (manual(documentEntry)) {
+      return { categoria: documentEntry!.category, camada: 'documento', contraparte };
+    }
+    // Camada 2: memória manual por estabelecimento vence sugestão de
+    // CNAE não confirmada (issue #17) — antes ela perdia.
+    if (manual(merchantEntry)) {
+      return { categoria: merchantEntry!.category, camada: 'estabelecimento', contraparte };
+    }
+    // Camada 3: sugestão de CNAE ainda não confirmada, já na memória
+    // ou gerada agora para CNPJ novo.
+    if (documentEntry) {
+      return { categoria: documentEntry.category, camada: 'cnae', contraparte };
+    }
+    if (contraparte.document && contraparte.documentKind === 'cnpj') {
+      const suggested = await this.suggestFromCnae(contraparte);
+      if (suggested) return { categoria: suggested, camada: 'cnae', contraparte };
+    }
+    if (merchantEntry) {
+      return { categoria: merchantEntry.category, camada: 'estabelecimento', contraparte };
     }
 
     // Camada 4: fallback atual.
@@ -144,9 +161,18 @@ export class LayeredCategorizer {
         suggested_category: categoryForCnae(info?.cnaeFiscal)
       };
       this.cnpjCache.set(cnpj, cached);
-      await this.persist(() => this.store.upsertCnpjCache(cached!));
+      if (this.persistSuggestions) {
+        await this.persist(() => this.store.upsertCnpjCache(cached!));
+      }
     }
     if (!cached.suggested_category) return null;
+    // Guarda em memória (issue #17): se já existe memória manual para
+    // este documento, a sugestão não a substitui nem na sessão. A
+    // guarda no banco fica no repositório (ignoreDuplicates).
+    const existente = this.memory.get(`documento:${cnpj}`);
+    if (existente && (existente.source === 'manual' || existente.confirmed)) {
+      return existente.category;
+    }
     const entry: MemoryEntry = {
       key_type: 'documento',
       key: cnpj,
@@ -157,7 +183,9 @@ export class LayeredCategorizer {
       confirmed: false
     };
     this.memory.set(memoryKey(entry), entry);
-    await this.persist(() => this.store.upsertMemory(entry));
+    if (this.persistSuggestions) {
+      await this.persist(() => this.store.upsertMemory(entry));
+    }
     return entry.category;
   }
 

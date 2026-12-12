@@ -116,7 +116,15 @@ export class SyncService {
           for (const transaction of unique.values()) {
             const previous = existing.get(transaction.id);
             if (!previous) inseridas++;
-            else if (sameTransaction(transaction, previous)) duplicadas++;
+            // Issue #17: categoria manual é preservada no upsert, então
+            // divergir dela não é atualização — sem isso, toda sync
+            // contaria a linha protegida como atualizada para sempre.
+            else if (sameTransaction(
+              previous.categoria_manual
+                ? { ...transaction, categoria: previous.categoria }
+                : transaction,
+              previous
+            )) duplicadas++;
             else atualizadas++;
           }
           await this.repository.upsert([...unique.values()]);
