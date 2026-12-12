@@ -43,6 +43,14 @@ create table if not exists public.transactions (
     parcela_atual integer,
     parcela_total integer,
     raw_payload jsonb,
+    -- Tombstone de exclusão na Pluggy (issue #11, sql/009): excluida_em
+    -- preenchido tira a transação da listagem sem apagar o registro;
+    -- reaparição limpa a exclusão e grava restaurada_em.
+    excluida_em timestamptz,
+    restaurada_em timestamptz,
+    exclusao_fonte text check (
+        exclusao_fonte is null or exclusao_fonte in ('webhook', 'manual')
+    ),
     created_at timestamptz not null default now(),
     updated_at timestamptz not null default now(),
     check (
@@ -62,6 +70,10 @@ create table if not exists public.transactions (
 );
 create index if not exists transactions_chronological_idx on public.transactions (data_hora asc, id asc);
 create index if not exists transactions_item_account_idx on public.transactions (item_id, account_id);
+create index if not exists transactions_excluida_em_idx on public.transactions (excluida_em)
+where excluida_em is not null;
+create index if not exists transactions_restaurada_em_idx on public.transactions (restaurada_em)
+where restaurada_em is not null;
 create table if not exists public.categorization_rules (
     id bigint generated always as identity primary key,
     priority integer not null default 100,
@@ -135,7 +147,8 @@ create or replace function public.list_muse_transactions(
     ) returns setof public.transactions language sql stable security invoker as $$ (
         select *
         from public.transactions
-        where (
+        where excluida_em is null
+            and (
                 p_since is not null
                 or p_cursor_time is not null
             )
@@ -157,7 +170,8 @@ union all
     from (
             select *
             from public.transactions
-            where p_since is null
+            where excluida_em is null
+                and p_since is null
                 and p_cursor_time is null
             order by data_hora desc,
                 id desc
@@ -167,6 +181,45 @@ union all
 order by data_hora asc,
     id asc;
 $$;
+-- Feed de exclusões e restaurações (issue #11): linhas cujo evento mais
+-- recente (exclusão ou restauração) é >= p_desde, ordenadas por esse
+-- instante e pelo id. p_desde nulo retorna desde o início.
+create or replace function public.list_muse_excluidas(
+        p_desde timestamptz,
+        p_limit integer
+    ) returns table (
+        id text,
+        excluida_em timestamptz,
+        restaurada_em timestamptz,
+        data_hora timestamptz,
+        descricao text,
+        valor_centavos bigint,
+        tipo text
+    ) language sql stable security invoker as $$
+        select
+            t.id,
+            t.excluida_em,
+            t.restaurada_em,
+            t.data_hora,
+            t.descricao,
+            t.valor_centavos,
+            t.tipo
+        from public.transactions t
+        where (t.excluida_em is not null or t.restaurada_em is not null)
+            and (
+                p_desde is null
+                or greatest(
+                    coalesce(t.excluida_em, '-infinity'::timestamptz),
+                    coalesce(t.restaurada_em, '-infinity'::timestamptz)
+                ) >= p_desde
+            )
+        order by greatest(
+                coalesce(t.excluida_em, '-infinity'::timestamptz),
+                coalesce(t.restaurada_em, '-infinity'::timestamptz)
+            ) asc,
+            t.id asc
+        limit p_limit;
+    $$;
 alter table public.transactions enable row level security;
 alter table public.categorization_rules enable row level security;
 alter table public.webhook_events enable row level security;
@@ -180,3 +233,8 @@ from public,
     anon,
     authenticated;
 grant execute on function public.list_muse_transactions(timestamptz, timestamptz, text, integer) to service_role;
+revoke all on function public.list_muse_excluidas(timestamptz, integer)
+from public,
+    anon,
+    authenticated;
+grant execute on function public.list_muse_excluidas(timestamptz, integer) to service_role;

@@ -21,6 +21,7 @@ sql/001_init.sql             tabelas, índices, trigger e função de paginaçã
 sql/002_expand_categories.sql categorias expandidas
 sql/003_counterparty_categorization.sql memória de contraparte e cache de CNPJ (issue #9)
 sql/004_oauth_tokens.sql      access tokens OAuth2 opacos, só hash (issue #6)
+sql/009_transaction_tombstones.sql tombstone de exclusões e feed (issue #11)
 tests/                       testes automatizados
 ```
 
@@ -64,7 +65,7 @@ Escopos:
 
 | Escopo | Rota |
 | --- | --- |
-| `transacoes:ler` | `GET /transacoes` |
+| `transacoes:ler` | `GET /transacoes`, `GET /transacoes/excluidas` |
 | `sync:executar` | `POST /sync/item/:itemId` |
 | `revisao:ler` | `GET /revisao/categorias` |
 | `revisao:confirmar` | `POST /revisao/categorias/confirmar` |
@@ -122,7 +123,7 @@ Durante a transição, as rotas aceitam **tanto** o token fixo (`MUSE_API_TOKEN`
 
 No dashboard da Pluggy, configure a URL pública HTTPS `https://SEU-DOMINIO/webhooks/pluggy` para eventos de itens e transações. Para autenticação, configure um cabeçalho personalizado `X-Webhook-Secret` no webhook do dashboard e coloque o mesmo valor aleatório em `PLUGGY_WEBHOOK_SECRET`. Com essa variável ausente ou vazia, o endpoint rejeita as requisições com status 503. A URL configurada diretamente em um item ou Connect Token não envia cabeçalhos personalizados: use um webhook do dashboard para este mecanismo. Esta implementação não verifica assinatura HMAC da Pluggy.
 
-Os eventos `item/created`, `item/updated`, `transactions/created` e `transactions/updated` consultam o item e sincronizam as páginas das contas correntes e cartões de crédito. Para o request caber no tempo que a Pluggy espera (~10 segundos), `item/updated`, `transactions/created` e `transactions/updated` sincronizam apenas uma **janela recente de 45 dias**; `item/created` mantém a sincronização **completa**, como backfill inicial de um item novo. A reconciliação horária usa uma janela mais ampla, de **90 dias** (ver abaixo), e o sync manual continua completo — é a válvula de escape para backfill ou para corrigir algo fora das janelas. O servidor obtém uma API key em `/auth`, renova antecipadamente e tenta novamente uma vez após `401`. Upserts pelo ID tornam reentregas idempotentes. Eventos não tratados são registrados como `ignored`; `transactions/deleted` e `item/deleted` **não removem** registros, exigindo reconciliação operacional. A tabela de logs registra cada tentativa, inclusive reentregas e falhas.
+Os eventos `item/created`, `item/updated`, `transactions/created` e `transactions/updated` consultam o item e sincronizam as páginas das contas correntes e cartões de crédito. Para o request caber no tempo que a Pluggy espera (~10 segundos), `item/updated`, `transactions/created` e `transactions/updated` sincronizam apenas uma **janela recente de 45 dias**; `item/created` mantém a sincronização **completa**, como backfill inicial de um item novo. A reconciliação horária usa uma janela mais ampla, de **90 dias** (ver abaixo), e o sync manual continua completo — é a válvula de escape para backfill ou para corrigir algo fora das janelas. O servidor obtém uma API key em `/auth`, renova antecipadamente e tenta novamente uma vez após `401`. Upserts pelo ID tornam reentregas idempotentes. Eventos não tratados são registrados como `ignored`. `transactions/deleted` e `item/deleted` têm tratamento próprio, descrito em [Exclusões e restaurações](#exclusões-e-restaurações-issue-11). A tabela de logs registra cada tentativa, inclusive reentregas e falhas.
 
 Se um segundo webhook do mesmo item chegar enquanto o sync do primeiro ainda está em andamento **na mesma instância**, ele é registrado como `ignored` e responde `200` imediatamente, sem iniciar um segundo sync nem sobrescrever o estado de saúde. Limitação: instâncias serverless distintas não compartilham esse controle, então retries que caírem em outra instância ainda podem sincronizar em paralelo (os upserts são idempotentes); a reconciliação horária, com sua janela de 90 dias, cobre o que for coalescido pelo dedup.
 
@@ -139,6 +140,33 @@ curl -X POST "https://SEU-DOMINIO/sync/item/ITEM_UUID" -H "Authorization: Bearer
 O sync manual sincroniza o **histórico completo**, sem janela de datas — diferente do webhook (45 dias) e da reconciliação horária (90 dias). A resposta do sync manual contém `item_id`, `transacoes_processadas` (inseridas + atualizadas), `transacoes_inseridas`, `transacoes_atualizadas`, `transacoes_ignoradas` (inválidas ou não mapeáveis) e `transacoes_duplicadas` (IDs repetidos na página ou registros sem alterações). A comparação inclui o payload original e a categoria, e os upserts continuam ocorrendo para registros inalterados. As contagens comparam com o estado lido antes de cada gravação; gravações concorrentes podem alterar o resultado dessa comparação.
 
 Contas fora do filtro (`BANK`/`CHECKING_ACCOUNT` e `CREDIT`/`CREDIT_CARD`) não são sincronizadas. Cada conta ignorada gera um warning estruturado `conta_ignorada`; o sync manual também retorna `contas_ignoradas` com `quantidade` e `contas`, uma lista de `{ conta_id, motivo }`. O identificador é o UUID da conta, ou `null` se não estiver em formato UUID; não são expostos nome, número, saldo ou subtipo recebido. O motivo é `subtipo_ausente` para subtipo nulo ou ausente e `tipo_ou_subtipo_nao_suportado` nos demais casos. Essas contas não entram em `transacoes_ignoradas`.
+
+## Exclusões e restaurações (issue #11)
+
+Transação excluída na Pluggy não é apagada do banco: ela ganha um **tombstone** (`excluida_em` + `exclusao_fonte`, migração [sql/009_transaction_tombstones.sql](sql/009_transaction_tombstones.sql)) e some de `GET /transacoes`, cujo formato não muda. Isso é reversível e auditável, porque a deleção na Pluggy pode não ser permanente: se a transação reaparecer num sync, o tombstone é limpo e `restaurada_em` é gravado.
+
+**Ordem de ativação:** execute a migração `009` no SQL Editor do Supabase **antes** do merge/deploy desta fase (o deploy da Vercel é automático). Sem ela, o resto da API continua funcionando, mas o webhook `transactions/deleted` falha e é registrado como `failed` (a Pluggy reenvia o evento) e `GET /transacoes/excluidas` responde `503` explicando a migração pendente. A migração é idempotente e pode ser executada novamente.
+
+Comportamento dos eventos (o webhook do dashboard deve estar assinado para todos os eventos, `all`):
+
+- `transactions/deleted` traz só os ids (`transactionIds`, em chunks de até 1.000). A API marca o tombstone em lote, restrito ao item do evento, sem sincronizar e sem tocar o estado de saúde. Id desconhecido ou já excluído é no-op e o evento é registrado como `completed`; payload inválido (item não-UUID, ids ausentes/vazios/acima do teto defensivo de 5.000) retorna `400`.
+- `item/deleted` **não apaga transações**: o histórico é o passado do orçamento e fica. O item é registrado na saúde como `error` com detalhe acionável, o que dispara o alerta existente no polling; a ação é remover o item de `PLUGGY_ITEM_IDS` ou reconectá-lo.
+- Reaparição: qualquer sync (webhook, reconciliação ou manual) que volte a enxergar uma transação com tombstone limpa a exclusão e grava `restaurada_em`, em update separado do upsert principal. Se a migração `009` ainda não rodou, essa restauração degrada com warning e o sync segue normalmente.
+- Fechamento de fatura pode deletar uma transação e recriá-la com id novo, sem ligação entre os ids: a antiga sai pelo tombstone e a nova entra pelo sync normal, sem contagem dupla na API.
+
+Feed para o cliente consumir as mudanças (mesmo escopo `transacoes:ler` de `GET /transacoes`):
+
+```sh
+curl "https://SEU-DOMINIO/transacoes/excluidas?desde=2026-12-12T00%3A00%3A00-03%3A00&limite=100" \
+  -H "Authorization: Bearer SEU_TOKEN"
+# {"excluidas":[{"id":"pluggy-tx-...","excluida_em":"2026-12-12T12:00:00.000-03:00",
+#   "restaurada_em":null,"data_hora":"2026-12-09T12:34:00.000-03:00",
+#   "descricao":"...","valor_centavos":1000,"tipo":"debito"}]}
+```
+
+Semântica do feed: `desde` é **inclusivo** sobre o instante do evento mais recente de cada transação (o maior entre `excluida_em` e `restaurada_em`); sem `desde`, retorna desde o início. A ordem é por esse instante e pelo `id`; `limite` vai de 1 a 500, padrão 100. O cliente avança o watermark para o maior instante retornado e repete a chamada inclusiva, deduplicando por `id` — o mesmo padrão de `desde` em `GET /transacoes`. Linha com `excluida_em` preenchido é exclusão vigente; linha só com `restaurada_em` é reaparição. Os campos de snapshot (`data_hora`, `descricao`, `valor_centavos`, `tipo`) ajudam o cliente a casar lançamentos legados. O tombstone é guardado indefinidamente (é pequeno; o `raw_payload` continua expurgado em 90 dias pela retenção), para um cliente offline não perder a deleção.
+
+Nesta fase, só a API muda: a remoção do lançamento já importado no Controle de Gastos (coluna `external_id` no app e watermark de exclusões no poller) vem nas fases seguintes da issue #11. Até lá, uma transação excluída some de `GET /transacoes` e aparece no feed, mas o lançamento antigo continua no app.
 
 ## Reconciliação agendada
 
@@ -336,7 +364,7 @@ Não envie `desde` nas chamadas seguintes quando iniciar a primeira chamada com 
 
 `desde` deve ser ISO 8601 com fuso e é **inclusivo** (`>=`): retorna também os registros exatamente na fronteira, portanto o cliente deve deduplicar por `id`. `limite` é inteiro de 1 a 500, padrão 100. Parâmetros desconhecidos são ignorados. Sem `desde` e sem `cursor`, a API devolve os `limite` registros mais recentes em ordem crescente, mas não cria cursor. Para iniciar o histórico a partir de 27/11/2026, use a primeira chamada acima. A resposta contém `transacoes` e `cursor`; continue até `cursor` ser `null`. O cursor preserva a precisão do PostgreSQL e o desempate por ID.
 
-O cursor não cria um snapshot: inserções retroativas, alterações de transações antigas e exclusões não são um feed de mudanças. Um polling baseado apenas na última `data_hora` não consegue detectar esses casos. Para evitar perdas, o Muse deve consultar periodicamente uma janela de sobreposição suficiente e fazer upsert por ID; para garantias completas é necessário implementar um feed baseado em alterações e tombstones. O valor de `data_hora` exposto tem precisão de milissegundos; o cursor conserva a precisão original.
+O cursor não cria um snapshot: inserções retroativas e alterações de transações antigas não são um feed de mudanças, e um polling baseado apenas na última `data_hora` não consegue detectar esses casos — para evitar perdas, o Muse deve consultar periodicamente uma janela de sobreposição suficiente e fazer upsert por ID. Exclusões e restaurações têm feed próprio, `GET /transacoes/excluidas` (ver abaixo), com watermark pelo instante do evento. O valor de `data_hora` exposto tem precisão de milissegundos; o cursor conserva a precisão original.
 
 ## Referências
 

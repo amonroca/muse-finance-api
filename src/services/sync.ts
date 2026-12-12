@@ -38,12 +38,36 @@ function sameTransaction(left: Transaction, right: Transaction): boolean {
 }
 
 export class SyncService {
+  private warnedRestore = false;
   constructor(
     private readonly pluggy: PluggyClient,
     private readonly repository: FinanceRepository,
     private readonly exchangeRate = new ExchangeRateService(),
     private readonly layered = new LayeredCategorizer(repository, new BrasilApiClient())
   ) {}
+  /**
+   * Reaparição (issue #11): transação que voltou a existir na Pluggy perde
+   * o tombstone e ganha restaurada_em, em update separado do upsert
+   * principal (que não inclui as colunas novas). Tolerante a erro: sem a
+   * migração 009 o sync normal não quebra, só avisa uma vez por instância.
+   */
+  private async restaurarReaparecidas(transactions: Transaction[]): Promise<void> {
+    if (transactions.length === 0) return;
+    try {
+      await this.repository.restoreTransactions(
+        [...new Set(transactions.map((transaction) => transaction.id))],
+        new Date().toISOString()
+      );
+    } catch (error) {
+      if (!this.warnedRestore) {
+        this.warnedRestore = true;
+        console.warn(
+          'Restauração de transações excluídas indisponível (migração 009 aplicada?); seguindo o sync:',
+          error instanceof Error ? error.message : 'erro desconhecido'
+        );
+      }
+    }
+  }
   async syncItem(itemId: string, dateFrom?: string, metrics?: SyncMetrics, contasIgnoradas?: ContaIgnorada[]): Promise<number> {
     await this.pluggy.assertItem(itemId);
     const [accounts, rules] = await Promise.all([this.pluggy.accounts(itemId, (conta) => contasIgnoradas?.push(conta)), this.repository.rules()]);
@@ -96,11 +120,13 @@ export class SyncService {
             else atualizadas++;
           }
           await this.repository.upsert([...unique.values()]);
+          await this.restaurarReaparecidas([...unique.values()]);
           metrics.inseridas += inseridas;
           metrics.atualizadas += atualizadas;
           metrics.duplicadas += duplicadas;
         } else {
           await this.repository.upsert(transactions);
+          await this.restaurarReaparecidas(transactions);
         }
         total += transactions.length;
       }

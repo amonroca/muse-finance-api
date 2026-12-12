@@ -9,16 +9,23 @@ import { ReviewService } from '../services/review';
 import { ItemHealthService } from '../services/item-health';
 import { OAuthError, OAuthService, TokenRateLimiter } from '../services/oauth';
 import { categories } from '../types/domain';
+import { saoPauloTime } from '../mappers/transaction';
 
 const webhookSchema = z.object({
   event: z.string().min(1).max(100),
   itemId: z.string().min(1).max(256).optional(),
   clientId: z.string().optional(),
+  // transactions/deleted (issue #11): a Pluggy manda só os ids, em chunks
+  // de até 1.000; o teto aqui é defensivo, bem acima do chunk oficial.
+  transactionIds: z.array(z.string().min(1).max(256)).min(1).max(5000).optional(),
+  accountId: z.string().max(256).optional(),
+  eventId: z.string().max(256).optional(),
   // Eventos de erro da Pluggy podem trazer o detalhe aqui; tudo opcional.
   error: z.object({ code: z.string().optional(), message: z.string().optional() }).passthrough().nullish(),
   status: z.string().optional()
 }).passthrough();
 const relevantEvents = new Set(['item/created', 'item/updated', 'transactions/created', 'transactions/updated']);
+const deletedEvents = new Set(['transactions/deleted', 'item/deleted']);
 const NEEDS_ATTENTION_HINT = /login|mfa|credential|waiting_user_input|user_input/i;
 
 export class FinanceController {
@@ -126,6 +133,43 @@ export class FinanceController {
       response.json(pageResponse(rows, query));
     } catch (error) { next(error); }
   };
+  /**
+   * Feed de exclusões e restaurações (issue #11), mesmo escopo de
+   * GET /transacoes. Semântica para polling por watermark: `desde` é
+   * inclusivo sobre o instante do evento mais recente de cada transação
+   * (excluida_em ou restaurada_em, o que for maior); sem `desde`, desde o
+   * início. Ordenado por esse instante e pelo id, com `limite` de 1 a 500
+   * (padrão 100). O cliente avança o watermark para o maior instante
+   * retornado e repete a chamada inclusiva, deduplicando por id — o mesmo
+   * padrão de `desde` em GET /transacoes. Linha com excluida_em é exclusão
+   * vigente; linha só com restaurada_em é reaparição. Sem a migração 009,
+   * responde 503 explicando, sem quebrar o resto da API.
+   */
+  listDeleted: RequestHandler = async (request, response, next) => {
+    const querySchema = z.object({
+      desde: z.string().datetime({ offset: true }).optional(),
+      limite: z.string().regex(/^[1-9]\d*$/).transform(Number).pipe(z.number().int().max(500)).optional()
+    });
+    const parsed = querySchema.safeParse(request.query);
+    if (!parsed.success) { next(new BadRequest('Parâmetros de paginação inválidos')); return; }
+    try {
+      const rows = await this.repository.listDeleted(parsed.data.desde ?? null, parsed.data.limite ?? 100);
+      response.json({
+        excluidas: rows.map((row) => ({
+          id: row.id,
+          excluida_em: row.excluida_em ? saoPauloTime(row.excluida_em) : null,
+          restaurada_em: row.restaurada_em ? saoPauloTime(row.restaurada_em) : null,
+          data_hora: saoPauloTime(row.data_hora),
+          descricao: row.descricao,
+          valor_centavos: row.valor_centavos,
+          tipo: row.tipo
+        }))
+      });
+    } catch (error) {
+      console.error('Feed de exclusões indisponível (migração 009 aplicada?)', error instanceof Error ? error.message : 'erro desconhecido');
+      response.status(503).json({ erro: { codigo: 'temporarily_unavailable', mensagem: 'Feed de exclusões indisponível; verifique a migração 009 no Supabase.' } });
+    }
+  };
   manualSync: RequestHandler = async (request, response, next) => {
     try {
       const itemId = z.string().uuid().parse(request.params.itemId);
@@ -176,7 +220,10 @@ export class FinanceController {
   webhook: RequestHandler = async (request, response, next) => {
     try {
       const parsed = webhookSchema.safeParse(request.body);
-      if (!parsed.success || (relevantEvents.has(parsed.data.event) && !z.string().uuid().safeParse(parsed.data.itemId).success)) throw new BadRequest('Payload inválido');
+      if (!parsed.success
+        || ((relevantEvents.has(parsed.data.event) || deletedEvents.has(parsed.data.event))
+          && !z.string().uuid().safeParse(parsed.data.itemId).success)
+        || (parsed.data.event === 'transactions/deleted' && !parsed.data.transactionIds)) throw new BadRequest('Payload inválido');
       const payload = parsed.data;
       if (payload.clientId && payload.clientId !== process.env.PLUGGY_CLIENT_ID) { response.status(403).json({ erro: { codigo: 'forbidden', mensagem: 'Forbidden' } }); return; }
       const logId = await this.repository.log(payload.event, payload.itemId ?? null, payload);
@@ -216,6 +263,26 @@ export class FinanceController {
               this.webhookSyncsEmAndamento.delete(itemId);
             }
           }
+        } else if (payload.event === 'transactions/deleted') {
+          // Exclusão na Pluggy (issue #11): tombstone em lote, restrito ao
+          // item, sem sync e sem tocar a saúde. Id desconhecido ou já
+          // excluído é no-op. Sem a migração 009 isto lança, o evento é
+          // registrado como failed e a Pluggy reenvia.
+          const externalIds = [...new Set(payload.transactionIds!)];
+          await this.repository.markDeleted(payload.itemId!, externalIds, 'webhook', this.agora().toISOString());
+          await this.repository.logStatus(logId, 'completed');
+        } else if (payload.event === 'item/deleted') {
+          // Item excluído na Pluggy (issue #11): o histórico fica (é o
+          // passado do orçamento); só registra saúde como erro, o que
+          // dispara o alerta existente no polling.
+          await this.health.record({
+            itemId: payload.itemId!,
+            status: 'error',
+            detalhe: 'Item excluído na Pluggy: histórico mantido; remova o item de PLUGGY_ITEM_IDS ou reconecte o item.',
+            pluggyStatus: payload.status ?? null,
+            fonte: 'webhook'
+          });
+          await this.repository.logStatus(logId, 'completed');
         } else if (payload.event.includes('error') && payload.itemId
           && z.string().uuid().safeParse(payload.itemId).success) {
           // item/error e afins (issue #2): registra o estado em vez de

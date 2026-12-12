@@ -67,7 +67,7 @@ describe('sincronização', () => {
       transactions: async function* () { yield records; }
     } as unknown as PluggyClient;
     const upsert = vi.fn(async (_transactions: Transaction[]) => undefined);
-    const repository = { rules: vi.fn(async () => []), upsert, memoryEntries: vi.fn(async () => []), cnpjCacheEntries: vi.fn(async () => []) } as unknown as FinanceRepository;
+    const repository = { rules: vi.fn(async () => []), upsert, memoryEntries: vi.fn(async () => []), cnpjCacheEntries: vi.fn(async () => []), restoreTransactions: vi.fn(async () => 0) } as unknown as FinanceRepository;
 
     await new SyncService(pluggy, repository).syncItem('item');
 
@@ -92,7 +92,8 @@ describe('sincronização', () => {
     const repository = {
       rules: vi.fn(async () => []), upsert,
       transactionsByIds: vi.fn(async (ids: string[]) => ids.flatMap((id) => stored.has(id) ? [stored.get(id)!] : [])),
-      memoryEntries: vi.fn(async () => []), cnpjCacheEntries: vi.fn(async () => [])
+      memoryEntries: vi.fn(async () => []), cnpjCacheEntries: vi.fn(async () => []),
+      restoreTransactions: vi.fn(async () => 0)
     } as unknown as FinanceRepository;
     const pluggy = {
       assertItem: vi.fn(async () => undefined), accounts: vi.fn(async () => [account]),
@@ -118,7 +119,7 @@ describe('sincronização', () => {
       transactions: async function* () { yield records; }
     } as unknown as PluggyClient;
     const upsert = vi.fn(async (_transactions: Transaction[]) => undefined);
-    const repository = { rules: vi.fn(async () => []), upsert, memoryEntries: vi.fn(async () => []), cnpjCacheEntries: vi.fn(async () => []) } as unknown as FinanceRepository;
+    const repository = { rules: vi.fn(async () => []), upsert, memoryEntries: vi.fn(async () => []), cnpjCacheEntries: vi.fn(async () => []), restoreTransactions: vi.fn(async () => 0) } as unknown as FinanceRepository;
     const warning = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
 
     const total = await new SyncService(pluggy, repository).syncItem('item');

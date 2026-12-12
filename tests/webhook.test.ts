@@ -9,7 +9,8 @@ import { dataInicialJanela, JANELA_RECONCILIACAO_DIAS, JANELA_WEBHOOK_DIAS, Sync
 const itemId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
 const repository = {
   log: vi.fn(async () => 1),
-  logStatus: vi.fn(async () => undefined)
+  logStatus: vi.fn(async () => undefined),
+  markDeleted: vi.fn(async (_itemId: string, _ids: string[], _fonte: string, _agora: string) => 0)
 };
 const sync = { syncItem: vi.fn(async (_itemId: string, _dateFrom?: string) => 0) };
 // Relógio fixo: a janela de 45 dias a partir de 2026-12-12 começa em 2026-10-28.
@@ -111,6 +112,80 @@ describe('processamento de webhook Pluggy', () => {
     expect(repository.logStatus).toHaveBeenCalledWith(1, 'ignored');
     expect(sync.syncItem).not.toHaveBeenCalled();
     expect(ItemHealthService.prototype.record).not.toHaveBeenCalled();
+  });
+
+  it('transactions/deleted marca tombstone restrito ao item, sem sync nem saúde', async () => {
+    repository.markDeleted.mockResolvedValueOnce(2);
+    const payload = {
+      event: 'transactions/deleted', itemId, clientId: 'cliente-teste',
+      accountId: 'conta-1', transactionIds: ['tx-1', 'tx-2', 'tx-1']
+    };
+    const response = await enviar(payload);
+    expect(response.status).toBe(200);
+    expect(response.body).toEqual({ ok: true });
+    // Ids deduplicados, fonte webhook, instante do relógio injetado.
+    expect(repository.markDeleted).toHaveBeenCalledWith(
+      itemId, ['tx-1', 'tx-2'], 'webhook', '2026-12-12T15:00:00.000Z');
+    expect(sync.syncItem).not.toHaveBeenCalled();
+    expect(ItemHealthService.prototype.record).not.toHaveBeenCalled();
+    expect(repository.logStatus).toHaveBeenCalledWith(1, 'completed');
+  });
+
+  it('transactions/deleted com id desconhecido ou já excluído é no-op completed', async () => {
+    repository.markDeleted.mockResolvedValueOnce(0);
+    const response = await enviar({ event: 'transactions/deleted', itemId, transactionIds: ['desconhecida'] });
+    expect(response.status).toBe(200);
+    expect(repository.logStatus).toHaveBeenCalledWith(1, 'completed');
+    expect(sync.syncItem).not.toHaveBeenCalled();
+  });
+
+  it('transactions/deleted aceita chunk grande de ids', async () => {
+    const transactionIds = Array.from({ length: 1000 }, (_, index) => `tx-${index}`);
+    const response = await enviar({ event: 'transactions/deleted', itemId, transactionIds });
+    expect(response.status).toBe(200);
+    expect(repository.markDeleted).toHaveBeenCalledWith(
+      itemId, transactionIds, 'webhook', '2026-12-12T15:00:00.000Z');
+  });
+
+  it('rejeita transactions/deleted e item/deleted inválidos sem processar', async () => {
+    const invalidos = [
+      { event: 'transactions/deleted', itemId: 'inválido', transactionIds: ['tx-1'] },
+      { event: 'transactions/deleted', itemId },
+      { event: 'transactions/deleted', itemId, transactionIds: 'tx-1' },
+      { event: 'transactions/deleted', itemId, transactionIds: [] },
+      { event: 'transactions/deleted', itemId, transactionIds: [''] },
+      { event: 'transactions/deleted', itemId, transactionIds: [123] },
+      { event: 'transactions/deleted', itemId, transactionIds: Array.from({ length: 5001 }, (_, i) => `tx-${i}`) },
+      { event: 'item/deleted', itemId: 'inválido' },
+      { event: 'item/deleted' }
+    ];
+    for (const payload of invalidos) {
+      expect((await enviar(payload)).status).toBe(400);
+    }
+    expect(repository.log).not.toHaveBeenCalled();
+    expect(repository.markDeleted).not.toHaveBeenCalled();
+    expect(sync.syncItem).not.toHaveBeenCalled();
+  });
+
+  it('item/deleted só alerta na saúde, sem apagar nem sincronizar', async () => {
+    const response = await enviar({ event: 'item/deleted', itemId, clientId: 'cliente-teste' });
+    expect(response.status).toBe(200);
+    expect(ItemHealthService.prototype.record).toHaveBeenCalledWith({
+      itemId, status: 'error',
+      detalhe: 'Item excluído na Pluggy: histórico mantido; remova o item de PLUGGY_ITEM_IDS ou reconecte o item.',
+      pluggyStatus: null, fonte: 'webhook'
+    });
+    expect(repository.markDeleted).not.toHaveBeenCalled();
+    expect(sync.syncItem).not.toHaveBeenCalled();
+    expect(repository.logStatus).toHaveBeenCalledWith(1, 'completed');
+  });
+
+  it('falha ao marcar tombstone registra failed e retorna 500 para a Pluggy reenviar', async () => {
+    repository.markDeleted.mockRejectedValueOnce(new Error('coluna excluida_em não existe'));
+    const response = await enviar({ event: 'transactions/deleted', itemId, transactionIds: ['tx-1'] });
+    expect(response.status).toBe(500);
+    expect(JSON.stringify(response.body)).not.toContain('excluida_em');
+    expect(repository.logStatus).toHaveBeenCalledWith(1, 'failed');
   });
 
   it.each([
