@@ -159,7 +159,7 @@ describe('endpoint /cron/reconcile', () => {
   const reconcile = { reconcile: vi.fn(async () => [{ item_id: ITEM, outcome: 'updated', status: 'UPDATED', execution_status: 'SUCCESS', transacoes_processadas: 3, error: null }]) } as unknown as ReconcileService;
   const app = createApp(new FinanceController(repository, fakeSync(async () => 0), reconcile));
 
-  beforeEach(() => { delete process.env.CRON_SECRET; delete process.env.PLUGGY_ITEM_IDS; });
+  beforeEach(() => { vi.clearAllMocks(); delete process.env.CRON_SECRET; delete process.env.PLUGGY_ITEM_IDS; });
   afterEach(() => { delete process.env.CRON_SECRET; delete process.env.PLUGGY_ITEM_IDS; });
 
   it('sem CRON_SECRET configurado, fecha o endpoint (fail-closed)', async () => {
@@ -174,6 +174,39 @@ describe('endpoint /cron/reconcile', () => {
     const ok = await request(app).get('/cron/reconcile').set('Authorization', 'Bearer segredo-cron');
     expect(ok.status).toBe(200);
     expect(ok.body).toMatchObject({ ok: true, itens: [{ item_id: ITEM, outcome: 'updated' }] });
+    expect(repository.log).toHaveBeenCalledWith('cron/reconcile-summary', null, {
+      itens: [{ item_id: ITEM, outcome: 'updated' }], sincronizados: 1, falhas: 0, ignorados: 0
+    });
+  });
+
+  it('persiste resultados e contagens sem detalhes de erro ou contas', async () => {
+    process.env.CRON_SECRET = 'segredo-cron';
+    process.env.PLUGGY_ITEM_IDS = ITEM;
+    vi.mocked(reconcile.reconcile).mockResolvedValueOnce([
+      { item_id: ITEM, outcome: 'error', status: null, execution_status: null, transacoes_processadas: null, contas_ignoradas: null, error: 'detalhe sensível' },
+      { item_id: ITEM, outcome: 'pending', status: 'UPDATING', execution_status: null, transacoes_processadas: null, contas_ignoradas: null, error: null }
+    ]);
+    const response = await request(app).post('/cron/reconcile').auth(process.env.CRON_SECRET, { type: 'bearer' });
+    expect(response.body.ok).toBe(false);
+    expect(repository.log).toHaveBeenCalledWith('cron/reconcile-summary', null, {
+      itens: [{ item_id: ITEM, outcome: 'error' }, { item_id: ITEM, outcome: 'pending' }],
+      sincronizados: 0, falhas: 1, ignorados: 1
+    });
+    expect(repository.logStatus).toHaveBeenCalledWith(1, 'failed');
+  });
+
+  it('falha ao registrar o resumo não altera a resposta', async () => {
+    process.env.CRON_SECRET = 'segredo-cron';
+    process.env.PLUGGY_ITEM_IDS = ITEM;
+    vi.mocked(repository.log).mockResolvedValueOnce(1).mockRejectedValueOnce(new Error('detalhe sensível'));
+    const aviso = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      const response = await request(app).get('/cron/reconcile').auth(process.env.CRON_SECRET, { type: 'bearer' });
+      expect(response.status).toBe(200);
+      expect(response.body.ok).toBe(true);
+      expect(aviso).toHaveBeenCalledWith(expect.objectContaining({ evento: 'cron/reconcile-summary' }));
+      expect(JSON.stringify(aviso.mock.calls)).not.toContain('detalhe sensível');
+    } finally { aviso.mockRestore(); }
   });
 
   it('sem PLUGGY_ITEM_IDS responde 503', async () => {

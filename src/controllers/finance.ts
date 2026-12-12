@@ -5,6 +5,7 @@ import { BadRequest, pageResponse, parsePageQuery } from '../services/pagination
 import { configuredItemIds, ReconcileService } from '../services/reconcile';
 import { dataInicialJanela, JANELA_WEBHOOK_DIAS, SyncService } from '../services/sync';
 import { ContaIgnorada } from '../services/pluggy';
+import { registrarLog } from '../services/log';
 import { ReviewService } from '../services/review';
 import { ItemHealthService } from '../services/item-health';
 import { OAuthError, OAuthService, TokenRateLimiter } from '../services/oauth';
@@ -296,6 +297,20 @@ export class FinanceController {
       const results = await this.reconcileService.reconcile(itemIds);
       const failed = results.some((result) => result.outcome === 'error');
       if (logId !== null) await this.repository.logStatus(logId, failed ? 'failed' : 'completed').catch(() => undefined);
+      const resumo = {
+        itens: results.map(({ item_id, outcome }) => ({ item_id, outcome })),
+        sincronizados: results.filter(({ outcome }) => ['updated', 'skipped_too_soon', 'managed_externally'].includes(outcome)).length,
+        falhas: results.filter(({ outcome }) => outcome === 'error' || outcome === 'needs_attention').length,
+        ignorados: results.filter(({ outcome }) => outcome === 'pending').length
+      };
+      try {
+        const resumoId = await this.repository.log('cron/reconcile-summary', null, resumo);
+        await this.repository.logStatus(resumoId, failed ? 'failed' : 'completed');
+      } catch {
+        registrarLog('aviso', 'Falha ao registrar resumo da reconciliação', {
+          rota: '/cron/reconcile', evento: 'cron/reconcile-summary'
+        });
+      }
       response.json({ ok: !failed, itens: results });
     } catch (error) { next(error); }
   };

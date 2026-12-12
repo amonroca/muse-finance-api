@@ -275,7 +275,7 @@ Ressalvas do cron do Supabase: os horários do `pg_cron` são sempre UTC; no pla
 
 O `vercel.json` também agenda a reconciliação uma vez por dia (`0 9 * * *` UTC, ou seja, entre 06:00 e 06:59 em São Paulo), como rede de segurança caso o job do Supabase pare. No plano Hobby da Vercel, cron jobs rodam no máximo uma vez por dia, em qualquer minuto dentro da hora agendada; uma expressão mais frequente faz o deploy falhar. Chamadas sobrepostas dos dois agendadores são inofensivas: a Pluggy responde `409` e o resultado é `skipped_too_soon`.
 
-A resposta traz o resultado por item (`outcome`): `updated`, `skipped_too_soon`, `managed_externally`, `pending`, `needs_attention` (MFA ou credenciais — só o usuário resolve, no portal Meu Pluggy) ou `error`. Uma falha em um item não impede os demais, e cada execução é registrada em `webhook_events` com `event_type = 'cron/reconcile'`.
+A resposta traz o resultado por item (`outcome`): `updated`, `skipped_too_soon`, `managed_externally`, `pending`, `needs_attention` (MFA ou credenciais — só o usuário resolve, no portal Meu Pluggy) ou `error`. Uma falha em um item não impede os demais, e cada execução é registrada em `webhook_events` com `event_type = 'cron/reconcile'`. Ao concluir, `cron/reconcile-summary` registra os outcomes e as contagens de itens sincronizados, com falha (`error` ou `needs_attention`) e ignorados (`pending`), sem detalhes ou payload bruto. Falha ao registrar o resumo não interrompe a resposta.
 
 Cada item sincronizado com sucesso também inclui `contas_ignoradas` no mesmo formato do sync manual; para itens não sincronizados ou com falha o campo é `null`, não uma contagem zero.
 
