@@ -187,9 +187,13 @@ export class ItemHealthService {
     const records = await this.store.listItemHealth();
     const itens: ItemHealthView[] = records.map((record) => {
       const verificadoEm = Date.parse(record.ultima_verificacao);
-      const status = !Number.isFinite(verificadoEm) || this.now().getTime() - verificadoEm > LIMITE_VERIFICACAO_MS
+      const stale = !Number.isFinite(verificadoEm) || this.now().getTime() - verificadoEm > LIMITE_VERIFICACAO_MS;
+      const status = stale
         ? 'stale' : record.status;
-      return { ...record, status, acao_recomendada: recommendedAction(status) };
+      const acaoRecomendada = stale && FAILURE.has(record.status)
+        ? recommendedAction(record.status)
+        : recommendedAction(status);
+      return { ...record, status, acao_recomendada: acaoRecomendada };
     });
     const existentes = new Set(records.map((record) => record.item_id.toLowerCase()));
     for (const itemId of itemIds) {

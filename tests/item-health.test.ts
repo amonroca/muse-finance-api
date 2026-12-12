@@ -84,6 +84,24 @@ async function issueToken(app: ReturnType<typeof buildApp>['app'], scope: string
 }
 
 describe('ItemHealthService', () => {
+  it.each([
+    ['needs_attention', 'Reautenticar'],
+    ['error', 'Verificar o item']
+  ] as const)('mantém a orientação de %s quando a verificação fica stale', async (status, orientacao) => {
+    const store = new MemoryHealthStore();
+    store.records.set(ITEM, {
+      item_id: ITEM, status, detalhe: null, pluggy_status: null,
+      ultima_verificacao: '2026-12-12T08:00:00.000Z',
+      ultima_sincronizacao_ok: null, estado_desde: '2026-12-12T08:00:00.000Z',
+      falhas_consecutivas: 1
+    });
+    const health = new ItemHealthService(store, () => new Date('2026-12-12T12:00:00.001Z'));
+
+    const result = await health.health();
+    expect(result.itens[0]).toMatchObject({ status: 'stale' });
+    expect(result.itens[0]?.acao_recomendada).toContain(orientacao);
+  });
+
   it('inclui itens configurados sem registro e detecta verificações antigas', async () => {
     const store = new MemoryHealthStore();
     let clock = new Date('2026-12-12T12:00:00Z');
