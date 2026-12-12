@@ -9,6 +9,11 @@ export function routes(controller: FinanceController, oauth: OAuthService): Rout
   router.post('/oauth/token', controller.oauthToken);
   router.get('/transacoes', requireScope('transacoes:ler', oauth), controller.list);
   router.get('/transacoes/excluidas', requireScope('transacoes:ler', oauth), controller.listDeleted);
+  // Correção pontual de categoria (issue #17, fase 2a): feed de
+  // eventos com escopo de leitura; escrita com escopo próprio.
+  router.get('/transacoes/correcoes-manuais', requireScope('transacoes:ler', oauth), controller.listManualCorrections);
+  router.post('/transacoes/:id/categoria', requireScope('categorias:corrigir', oauth), controller.correctCategory);
+  router.post('/transacoes/:id/categoria/desfazer', requireScope('categorias:corrigir', oauth), controller.undoCategoryCorrection);
   router.post('/sync/item/:itemId', requireScope('sync:executar', oauth), controller.manualSync);
   router.post('/webhooks/pluggy', webhookAuth, controller.webhook);
   router.get('/saude/itens', requireScope('saude:ler', oauth), controller.itemHealth);
