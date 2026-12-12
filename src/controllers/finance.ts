@@ -400,7 +400,7 @@ export class FinanceController {
    */
   itemHealth: RequestHandler = async (_request, response, _next) => {
     try {
-      response.json(await this.health.health());
+      response.json(await this.health.health(configuredItemIds()));
     } catch (error) {
       console.error('Saúde dos itens indisponível (migração 005 aplicada?)', error instanceof Error ? error.message : 'erro desconhecido');
       response.status(503).json({ erro: { codigo: 'temporarily_unavailable', mensagem: 'Saúde dos itens indisponível; verifique as migrações 005/006 no Supabase.' } });

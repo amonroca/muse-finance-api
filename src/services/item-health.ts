@@ -64,9 +64,10 @@ export interface ItemHealthStore {
 }
 
 const FAILURE = new Set<ItemHealthStatus>(['needs_attention', 'error']);
+export const LIMITE_VERIFICACAO_MS = 2 * 60 * 60 * 1000;
 
 /** Ação recomendada por status — o que o usuário faz para destravar. */
-export function recommendedAction(status: ItemHealthStatus): string {
+export function recommendedAction(status: ItemHealthStatus | 'stale'): string {
   switch (status) {
     case 'ok':
       return 'Nenhuma ação necessária.';
@@ -80,10 +81,15 @@ export function recommendedAction(status: ItemHealthStatus): string {
       return 'Verificar o item no portal Meu Pluggy e os logs da API; se persistir, reconectar o item.';
     case 'desconhecido':
       return 'Sem verificação registrada ainda; aguardar a próxima reconciliação.';
+    case 'stale':
+      return 'Verificar a reconciliação e os logs da API; a última verificação está desatualizada.';
   }
 }
 
-export interface ItemHealthView extends ItemHealthRecord {
+export interface ItemHealthView extends Omit<ItemHealthRecord, 'status' | 'ultima_verificacao' | 'estado_desde'> {
+  status: ItemHealthStatus | 'stale';
+  ultima_verificacao: string | null;
+  estado_desde: string | null;
   acao_recomendada: string;
 }
 
@@ -178,13 +184,26 @@ export class ItemHealthService {
   }
 
   /** Leitura para GET /saude/itens. Lança se a tabela não existir (503 no controller). */
-  async health(): Promise<{ ok: boolean; itens: ItemHealthView[] }> {
+  async health(itemIds: string[] = []): Promise<{ ok: boolean; itens: ItemHealthView[] }> {
     const records = await this.store.listItemHealth();
-    const itens = records
-      .slice()
-      .sort((a, b) => a.item_id.localeCompare(b.item_id))
-      .map((record) => ({ ...record, acao_recomendada: recommendedAction(record.status) }));
-    return { ok: itens.every((item) => !FAILURE.has(item.status)), itens };
+    const itens: ItemHealthView[] = records.map((record) => {
+      const verificadoEm = Date.parse(record.ultima_verificacao);
+      const status = !Number.isFinite(verificadoEm) || this.now().getTime() - verificadoEm > LIMITE_VERIFICACAO_MS
+        ? 'stale' : record.status;
+      return { ...record, status, acao_recomendada: recommendedAction(status) };
+    });
+    const existentes = new Set(records.map((record) => record.item_id.toLowerCase()));
+    for (const itemId of itemIds) {
+      if (existentes.has(itemId.toLowerCase())) continue;
+      existentes.add(itemId.toLowerCase());
+      itens.push({
+        item_id: itemId, status: 'desconhecido', detalhe: null, pluggy_status: null,
+        ultima_verificacao: null, ultima_sincronizacao_ok: null, estado_desde: null,
+        falhas_consecutivas: 0, acao_recomendada: recommendedAction('desconhecido')
+      });
+    }
+    itens.sort((a, b) => a.item_id.localeCompare(b.item_id));
+    return { ok: itens.every((item) => item.status !== 'stale' && item.status !== 'desconhecido' && !FAILURE.has(item.status)), itens };
   }
 }
 
